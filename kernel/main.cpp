@@ -16,6 +16,7 @@
 #include "battery.h"
 #include "darwin.h"
 #include "fileport.h"
+#include "sensors.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -201,6 +202,7 @@ int main(int argc, char** argv) {
   shm::init();
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
+  sensors::init();  // the same for location fixes
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
