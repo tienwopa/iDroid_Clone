@@ -396,6 +396,7 @@ int64_t monotonic_ns() {
 
 bool make_shareable(uint64_t addr, uint64_t len, int prot) {
   memobj::prepare_write(addr, len);
+  memobj::forget_region(addr, len);
   note_ro_cache_write(addr, len);
   int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-twice", 1 /*MFD_CLOEXEC*/));
   if (fd < 0) return false;

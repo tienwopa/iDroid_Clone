@@ -612,36 +612,9 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t lo = 0, hi = 0, off = 0;
       int prot = 0;
       bool shared = false;
-      int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) {
-        static thread_local char text[1 << 16];
-        static thread_local char line[512];
-        size_t have = 0, ll = 0;
-        bool found = false;
-        while (!found) {
-          ssize_t got = read(fd, text, sizeof text);
-          if (got <= 0) break;
-          have = static_cast<size_t>(got);
-          for (size_t i = 0; i < have && !found; ++i) {
-            if (text[i] != '\n') { if (ll < sizeof line - 1) line[ll++] = text[i]; continue; }
-            line[ll] = 0;
-            ll = 0;
-            unsigned long long a = 0, b2 = 0, o = 0;
-            char perm[8] = {};
-            if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
-            if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
-            lo = a < vm::kGuestLo ? vm::kGuestLo : a;
-            hi = b2;
-            off = o;
-            prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
-            prot = memobj::logical_prot(lo, prot);
-            shared = perm[3] == 's';
-            found = true;
-          }
-        }
-        close(fd);
-      }
+      if (!memobj::noted_region(want, &lo, &hi, &prot) &&
+          !memobj::host_region(want, &lo, &hi, &off, &prot, &shared))
+        hi = 0;
       if (!hi) { n = r.simple(1); return 0; }  // KERN_INVALID_ADDRESS: nothing above
       ReplySpec sp;
       sp.ports.push_back(0);  // object_name: always null

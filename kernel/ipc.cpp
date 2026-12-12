@@ -1250,7 +1250,7 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
       } else if (d.type == 1 || d.type == 3) {
         uint64_t addr = 0;
         if (d.size) {
-          vm::map_anon(&addr, d.size, 0, 1, 3);
+          if (vm::map_anon(&addr, d.size, 0, 1, 3) == 0) memobj::note_region(addr, d.size);
           memcpy(reinterpret_cast<void*>(addr), d.data, d.size);
         }
         uint32_t sz = static_cast<uint32_t>(d.size);
