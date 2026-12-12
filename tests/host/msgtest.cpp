@@ -47,6 +47,9 @@ int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void
 namespace commpage {
 uint64_t absolute_time() { return 0; }
 }
+namespace memobj {
+void note_region(uint64_t, uint64_t) {}
+}  // namespace memobj
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   void* p = calloc(1, size ? size : 1);

@@ -21,6 +21,8 @@
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "maps_reader.h"
+#include "region_notes.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -85,6 +87,8 @@ struct LocalMap {
   bool shared;        // true => MAP_SHARED on mutable mem-<entry_id>
   bool immutable;     // true => entry_id is an immutable CoW snapshot
 };
+
+RegionNotes g_regions;
 
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
@@ -872,6 +876,21 @@ int entry_backing_maps(uint64_t addr) {
 
 void init() { ensure_table(); }
 
+bool host_region(uint64_t at, uint64_t* lo, uint64_t* hi, uint64_t* offset, int* prot, bool* shared) {
+  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  MapsReader reader(at, vm::kGuestLo, vm::kGuestHi);
+  bool found = false;
+  // (The host hands out about a page of text a read, and starts each at a line.)
+  for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
+    found = reader.take(g_maps_chunk, static_cast<size_t>(got));
+  close(fd);
+  if (!found) return false;
+  *lo = reader.lo, *hi = reader.hi, *offset = reader.offset, *shared = reader.shared;
+  *prot = logical_prot(reader.lo, reader.prot);
+  return true;
+}
+
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
 void port_gone(uint64_t index) {
@@ -915,8 +934,13 @@ bool prepare_write(uint64_t addr, uint64_t len) {
   return changed;
 }
 
+void note_region(uint64_t addr, uint64_t len) { g_regions.add(addr, addr + vm::round_up(len), PROT_READ | PROT_WRITE); }
+bool noted_region(uint64_t at, uint64_t* lo, uint64_t* hi, int* prot) { return g_regions.find(at, lo, hi, prot); }
+void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + len); }
+
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  g_regions.forget(addr, addr + len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -992,6 +1016,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  g_regions.protect(addr, addr + len, new_prot);
   if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
     invalidate_completed_remote(addr, addr + len);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
@@ -1039,6 +1064,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 void reset_local() {
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
+  g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1052,6 +1078,7 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  g_regions.reset(true);
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);

@@ -62,8 +62,18 @@ bool on_write_fault(uint64_t addr);
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
+// The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
+// reservation counts as unmapped), with its logical protection. False: nothing above.
+bool host_region(uint64_t at, uint64_t* lo, uint64_t* hi, uint64_t* offset, int* prot, bool* shared);
+
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h); and the note that covers `at`, if there is one.
+void note_region(uint64_t addr, uint64_t len);
+bool noted_region(uint64_t at, uint64_t* lo, uint64_t* hi, int* prot);
+// Its mapping became another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();
