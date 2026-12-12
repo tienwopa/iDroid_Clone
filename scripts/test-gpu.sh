@@ -6,9 +6,10 @@
 # scratch directory, all of this build (build/android, build/gpu), the root read as it is.
 #   scripts/test-gpu.sh [ikernel options] /usr/local/bin/PROGRAM [args]
 #       e.g. scripts/test-gpu.sh /usr/local/bin/metaltri    (draws a triangle, reads it back)
-#   scripts/test-gpu.sh --record [ikernel options] /usr/local/bin/PROGRAM [args]
+#   scripts/test-gpu.sh --record [--record-file PATH] [ikernel options] /usr/local/bin/PROGRAM [args]
 #       no host: the Metal bundle is answered from the record of a device (gpu/record), which
-#       is enough to make a device object and nothing more (metaldev); runs on the emulator too
+#       is enough to make a device object and nothing more (metaldev); runs on the emulator too.
+#       --record-file PATH or GPU_RECORD=PATH selects the record (default: gpu/record/adreno840.igdv)
 #   scripts/test-gpu.sh --script gpu/tests/stress.sh
 #       one of the device's own test scripts (gpu/tests), in the same place
 # IDROID_TARGET says whose firmware (scripts/device.sh):
@@ -24,12 +25,52 @@
 # Logs: build/gpu/guest.log (ikernel and the program), build/gpu/host.log (the host).
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
-gpu_target
 MODE=run
-case "${1:-}" in
-    --record) MODE=record; shift ;;
-    --script) MODE=script; SCRIPT=$2; shift 2 ;;
-esac
+RECORD_SRC=${GPU_RECORD:-}
+RECORD_EXPLICIT=0
+if [ -n "$RECORD_SRC" ]; then
+    RECORD_EXPLICIT=1
+fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --record) MODE=record; shift ;;
+        --record-file)
+            if [ $# -lt 2 ]; then
+                echo "test-gpu.sh: --record-file requires a path" >&2
+                exit 2
+            fi
+            RECORD_SRC=$2
+            RECORD_EXPLICIT=1
+            shift 2
+            ;;
+        --record-file=*)
+            RECORD_SRC=${1#--record-file=}
+            RECORD_EXPLICIT=1
+            shift
+            ;;
+        --script)
+            if [ $# -lt 2 ]; then
+                echo "test-gpu.sh: --script requires a path" >&2
+                exit 2
+            fi
+            MODE=script
+            SCRIPT=$2
+            shift 2
+            ;;
+        *) break ;;
+    esac
+done
+if [ -z "$RECORD_SRC" ]; then
+    RECORD_SRC="$REPO/gpu/record/adreno840.igdv"
+elif [ ! -f "$RECORD_SRC" ] && [ -f "$REPO/$RECORD_SRC" ]; then
+    RECORD_SRC="$REPO/$RECORD_SRC"
+fi
+if [ ! -f "$RECORD_SRC" ]; then
+    echo "test-gpu.sh: record file not found: $RECORD_SRC" >&2
+    exit 1
+fi
+RECORD_NAME=$(basename "$RECORD_SRC")
+gpu_target
 ROOT=$D/root
 mkdir -p "$GPU_OUT/tmp"
 LIB=$GPU_OUT/host/lib/libreims_vgpu.so
@@ -45,13 +86,18 @@ fi
 IK=$T/ikernel
 HOST=$T/bin/gpu-host
 B=$ROOT/System/Library/Extensions/reims-graphics.bundle
-dsh "mkdir -p $T/bin $T/lib $T/tmp $ROOT/usr/local/bin"
+dsh "mkdir -p $T/bin $T/lib $T/tmp $T/record $ROOT/usr/local/bin"
 dstop $IK $HOST  # what an earlier run left running
 dput "$REPO/build/android/ikernel" $IK
 dput "$GPU_OUT/host/bin/gpu-host" $HOST
 dput "$GPU_OUT/host/bin/reims-vgpu-compile" $T/bin/reims-vgpu-compile
 dput "$LIB" $T/lib/libreims_vgpu.so
-dput "$REPO/gpu/record/adreno840.igdv" $T/adreno840.igdv
+for rec in "$REPO/gpu/record"/*.igdv; do
+    [ -f "$rec" ] || continue
+    dput "$rec" "$T/record/$(basename "$rec")"
+done
+dput "$RECORD_SRC" "$T/$RECORD_NAME"
+RECORD_DEV="$T/$RECORD_NAME"
 same=1
 for f in reims-graphics Info.plist _CodeSignature/CodeResources; do
     [ "$(dsh "md5sum $B/$f 2>/dev/null" | cut -d' ' -f1)" = "$(md5 -q "$GPU_OUT/bundle/reims-graphics.bundle/$f")" ] || same=0
@@ -72,11 +118,12 @@ fi
 (cd "$REPO/build/guest" && COPYFILE_DISABLE=1 tar cf - --exclude '*.dSYM' .) | adb exec-in $AS tar xf - -C $ROOT/usr/local/bin
 
 # What runs on the device, as the owner of the place. A script of gpu/tests gets the same
-# names: T (its directory, the one it is in), IK, HOST, ROOT, SOCKET, `host_start` and
-# `host_stop`.
+# names: T (its directory, the one it is in), IK, HOST, ROOT, SOCKET, RECORD_FILE, RECORD_DIR,
+# RECORD_EXPLICIT, `host_start` and `host_stop`.
 {
     cat <<HEAD
 T=$T IK=$IK HOST=$HOST ROOT=$ROOT SOCKET=$SOCKET
+RECORD_FILE=$RECORD_DEV RECORD_DIR=$T/record RECORD_EXPLICIT=$RECORD_EXPLICIT
 HOST_FLAGS='${HOST_FLAGS--v}'
 HEAD
     cat <<'BODY'
@@ -92,7 +139,7 @@ host_stop() { kill $H 2>/dev/null; }
 mkdir -p s0
 BODY
     case $MODE in
-        record) echo '$IK --root $ROOT --scratch $T/s0 --panel-port 0 --gpu-record $T/adreno840.igdv "$@" > guest.log 2>&1; echo "exit $?"' ;;
+        record) echo '$IK --root $ROOT --scratch $T/s0 --panel-port 0 --gpu-record "$RECORD_FILE" "$@" > guest.log 2>&1; echo "exit $?"' ;;
         run) echo 'host_start; $IK --root $ROOT --scratch $T/s0 --panel-port 0 --gpu $SOCKET "$@" > guest.log 2>&1; echo "exit $?"; sleep 1; host_stop' ;;
         script) cat "$SCRIPT" ;;
     esac

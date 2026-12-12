@@ -12,10 +12,12 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
+#ifndef IDROID_DISPLAY_OUT_TEST
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <media/NdkImageReader.h>
 #include <reims_vgpu.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -35,9 +37,14 @@
 #include "display_link.h"
 
 class DisplayOut {
+#ifdef IDROID_DISPLAY_OUT_TEST
+  friend struct DisplayOutTestPeer;
+#endif
  public:
   // `say` writes a line of the host's log.
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  explicit DisplayOut(void (*say)(const char* fmt, ...),
+                      std::chrono::milliseconds release_wait_timeout = std::chrono::milliseconds(2000))
+      : say_(say), release_wait_timeout_(release_wait_timeout) {}
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -69,7 +76,8 @@ class DisplayOut {
   static constexpr int32_t kImages = 8;
 
   AImageReader* make_reader(ANativeWindow** window) {
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                           AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
@@ -125,7 +133,14 @@ class DisplayOut {
     if (source == reader_ && held_.size() == kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      const bool ready = image_released_.wait_for(
+          hold, release_wait_timeout_, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      if (!ready) {
+        say_("the display: timed out waiting for image release (%zu held); retiring queue", held_.size());
+        retired_ = true;
+        if (link_ >= 0) shutdown(link_, SHUT_RDWR);
+        return;
+      }
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -196,6 +211,67 @@ class DisplayOut {
     }
   }
 
+  bool handle_link_packet(int fd) {
+    DisplayPacket p;
+    iovec iov = {&p, sizeof p};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n;
+    do n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+    while (n < 0 && errno == EINTR);
+    int fence = -1;
+    size_t descriptors = 0;
+    for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      descriptors += count;
+      for (size_t i = 0; i < count; ++i) {
+        int rfd;
+        memcpy(&rfd, CMSG_DATA(c) + i * sizeof(int), sizeof rfd);
+        if (fence < 0) fence = rfd;
+        else close(rfd);
+      }
+    }
+    const bool received = n == static_cast<ssize_t>(sizeof p) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
+    const bool released = received && p.magic == kDisplayReleased;
+    const bool with_fence = released && p.b == kDisplayReleaseFence;
+    if (!received || (released && p.b && !with_fence) || descriptors != static_cast<size_t>(with_fence)) {
+      if (fence >= 0) close(fence);
+      if (n > 0) say_("the display: incomplete release packet");
+      return false;
+    }
+    uint32_t refresh_mhz = 0;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (released) {
+        auto it = held_.find(p.a);
+        if (it != held_.end()) {
+          AImage_deleteAsync(it->second, fence);
+          fence = -1;
+          held_.erase(it);
+          image_released_.notify_one();
+          ++released_;
+        }
+      } else if (p.magic == kDisplayShowing) {
+        // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
+        const bool compatible = p.c == kDisplayVersion;
+        const bool showing = compatible && p.a != 0;
+        if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
+        // Losing the layer does not release submitted images. The app can still acknowledge them.
+        release_fences_ = compatible && p.b != 0;
+        showing_ = showing;
+        if (compatible && p.d > 0) refresh_mhz = p.d;
+      }
+    }
+    if (refresh_mhz > 0) rvg_android_set_refresh_hz(static_cast<double>(refresh_mhz) / 1000.0);
+    if (fence >= 0) close(fence);
+    return true;
+  }
+
   // The relay, for as long as it lives, again and again: the app may come and go.
   void link_loop() {
     for (;;) {
@@ -223,60 +299,7 @@ class DisplayOut {
         std::lock_guard<std::mutex> hold(lock_);
         link_ = sv[0];
       }
-      for (;;) {
-        DisplayPacket p;
-        iovec iov = {&p, sizeof p};
-        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-        msghdr msg = {};
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof control;
-        ssize_t n;
-        do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
-        while (n < 0 && errno == EINTR);
-        int fence = -1;
-        size_t descriptors = 0;
-        for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
-          if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-          const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-          descriptors += count;
-          for (size_t i = 0; i < count; ++i) {
-            int fd;
-            memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
-            if (fence < 0) fence = fd;
-            else close(fd);
-          }
-        }
-        const bool received = n == static_cast<ssize_t>(sizeof p) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
-        const bool released = received && p.magic == kDisplayReleased;
-        const bool with_fence = released && p.b == kDisplayReleaseFence;
-        if (!received || (released && p.b && !with_fence) || descriptors != static_cast<size_t>(with_fence)) {
-          if (fence >= 0) close(fence);
-          if (n > 0) say_("the display: incomplete release packet");
-          break;
-        }
-        std::lock_guard<std::mutex> hold(lock_);
-        if (released) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
-            fence = -1;
-            held_.erase(it);
-            image_released_.notify_one();
-            ++released_;
-          }
-        } else if (p.magic == kDisplayShowing) {
-          // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
-          const bool compatible = p.c == kDisplayVersion;
-          const bool showing = compatible && p.a != 0;
-          if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
-          // Losing the layer does not release submitted images. The app can still acknowledge them.
-          release_fences_ = compatible && p.b != 0;
-          showing_ = showing;
-        }
-        if (fence >= 0) close(fence);
-      }
+      while (handle_link_packet(sv[0])) {}
       // Wake any producer send before taking its lock and closing the link.
       shutdown(sv[0], SHUT_RDWR);
       bool retired;
@@ -316,6 +339,7 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
+  std::chrono::milliseconds release_wait_timeout_{2000};
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only

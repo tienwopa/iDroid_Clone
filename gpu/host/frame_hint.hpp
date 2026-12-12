@@ -65,6 +65,7 @@ class FrameHint {
     int64_t (*now)() = nullptr;
     int32_t (*self)() = nullptr;
     bool (*library_thread)(int32_t tid) = nullptr;
+    bool (*frame_thread)(int32_t tid) = nullptr;
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
@@ -116,6 +117,7 @@ class FrameHint {
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.library_thread) seams_.library_thread = &FrameHint::library_thread;
+    if (!seams_.frame_thread) seams_.frame_thread = &FrameHint::frame_thread;
   }
 
   static int64_t now_ns() {
@@ -126,17 +128,31 @@ class FrameHint {
 
   static int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
-  // Whether `tid` is one of the library's threads, which wait on the host's calls: its compile
-  // pool's and queues' (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
-  static bool library_thread(int32_t tid) {
+  static bool read_comm(int32_t tid, char (&comm)[16]) {
     char path[48];
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
-    char comm[16] = {};
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
     close(fd);
-    return n > 0 && strncmp(comm, "reims-vgpu", 10) == 0;
+    return n > 0;
+  }
+
+  // Whether `tid` is one of the library's threads, which wait on the host's calls: its compile
+  // pool's and queues' (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
+  static bool library_thread(int32_t tid) {
+    char comm[16] = {};
+    return read_comm(tid, comm) && strncmp(comm, "reims-vgpu", 10) == 0;
+  }
+
+  // Whether `tid` is a frame-critical render/submit/completion thread (`reims-vgpu.window`,
+  // `reims-vgpu.rt-handed-on`, `m2v-submit`, `m2v-complete`), ranked ahead of idle host threads
+  // and background compile workers when ADPF caps the session thread count.
+  static bool frame_thread(int32_t tid) {
+    char comm[16] = {};
+    if (!read_comm(tid, comm)) return false;
+    return strncmp(comm, "reims-vgpu.wind", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+           strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -185,10 +201,12 @@ class FrameHint {
     return tids;
   }
 
-  // Rank threads only on fallback. Within each group keep current members ahead of new
-  // arrivals, so a new host thread can replace a library worker without displacing a peer.
+  // Rank threads only on fallback. Keep frame-critical render/submit/complete threads first
+  // (after `self`), then host threads, then library workers. Within each group keep current
+  // members ahead of new arrivals, so a new host thread can replace a library worker without
+  // displacing a peer.
   std::vector<int32_t> preferred() const {
-    std::vector<int32_t> held_host, fresh_host, held_library, fresh_library;
+    std::vector<int32_t> held_frame, fresh_frame, held_host, fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
     const int32_t self = seams_.self();
     for (int32_t tid : all_) {
@@ -197,12 +215,15 @@ class FrameHint {
         continue;
       }
       const bool held = std::binary_search(tids_.begin(), tids_.end(), tid);
-      if (seams_.library_thread(tid))
+      if (seams_.frame_thread && seams_.frame_thread(tid))
+        (held ? held_frame : fresh_frame).push_back(tid);
+      else if (seams_.library_thread(tid))
         (held ? held_library : fresh_library).push_back(tid);
       else
         (held ? held_host : fresh_host).push_back(tid);
     }
-    for (const auto* list : {&held_host, &fresh_host, &held_library, &fresh_library})
+    for (const auto* list :
+         {&held_frame, &fresh_frame, &held_host, &fresh_host, &held_library, &fresh_library})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }

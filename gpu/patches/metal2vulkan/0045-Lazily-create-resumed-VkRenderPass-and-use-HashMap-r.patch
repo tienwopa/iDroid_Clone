@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:43:45 +0000
+Subject: [PATCH] Lazily create resumed VkRenderPass and use HashMap render
+ pass cache
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On devices without VK_EXT_attachment_feedback_loop_layout (such as
+Samsung Xclipse 940), every render pass runs through render_pass::begun().
+Previously, begun() eagerly cloned Shape and created/cached the resumed
+(LOAD) VkRenderPass object even for CLEAR/DONT_CARE UI passes that never
+call interrupt(), doubling Kept cache pressure and triggering unnecessary
+vkCreateRenderPass2 calls. In addition, Kept<K, V> scanned its 64 entries
+linearly with Vec equality comparisons under a global mutex.
+
+Switch Kept<K, V> to a HashMap for O(1) lookup while preserving LRU
+eviction, create the framebuffer against the begin VkRenderPass (Vulkan
+1.4 §8.3 render-pass-compatible with resumed), and create the resumed
+VkRenderPass lazily in Begun::prepare_resume() before ending the pass in
+RenderCommandEncoder::interrupt().
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |  9 +++
+ .../src/render_encoder.rs                     |  1 +
+ .../metal2vulkan-runtime/src/render_pass.rs   | 78 +++++++++++++------
+ .../src/tests/render_pass.rs                  | 27 ++++---
+ 4 files changed, 82 insertions(+), 33 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..ee71c98924093d9e93594122aa958ca0fdc3e5a5 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -972,6 +972,15 @@ impl Pass {
+             .chain(resolves.filter(|r| r.moves()).map(|r| &r.texture))
+     }
+ 
++    /// Prepares the resumed render pass object on devices without the attachment feedback loop
++    /// before ending the pass for an `interrupt()` restart.
++    pub(crate) fn prepare_resume(&self, core: &Arc<Core>) -> Result<(), Error> {
++        if let Some(objects) = &self.objects {
++            objects.prepare_resume(core)?;
++        }
++        Ok(())
++    }
++
+     /// Records `vkCmdBeginRendering` of the pass into `command`; `resumed`, again after the
+     /// encoder ended it early, loading what it stored.
+     ///
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 9515ee6f8492514199df266ef3506e21fd073dd4..701bd31009663944fce93fcce65af36569430840 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5502,6 +5502,7 @@ impl RenderCommandEncoder {
+             !self.results.counting(),
+             "no command ends the rendering while a visibility result's query counts the draws"
+         );
++        self.pass.prepare_resume(&self.core)?;
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let core = &*self.core;
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 4374d3489ce6dc9dc276305bba75f9b416bdce29..782de821b5c88be61be5ce4e9131516d40aee3fe 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -56,7 +56,9 @@ use crate::pass::{Pass, Target};
+ use crate::reaper::{Free, Job};
+ use ash::vk;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+-use std::sync::{Arc, Mutex, Weak};
++use std::collections::HashMap;
++use std::hash::Hash;
++use std::sync::{Arc, Mutex, OnceLock, Weak};
+ 
+ /// The most render pass objects the device keeps for its recent passes.
+ pub(crate) const KEPT: usize = 64;
+@@ -175,6 +177,20 @@ impl Shape {
+         }
+     }
+ 
++    /// Whether every non-resolve attachment already loads its contents (`LOAD`), so
++    /// [`resumed`](Self::resumed) would produce the same shape.
++    pub(crate) fn is_resumed(&self) -> bool {
++        let is_resolve = |at: u32| {
++            self.resolves.iter().flatten().any(|&r| r == at)
++                || self.depth_stencil_resolve.is_some_and(|(r, _, _)| r == at)
++        };
++        self.attachments.iter().enumerate().all(|(i, a)| {
++            is_resolve(i as u32)
++                || (a.load == vk::AttachmentLoadOp::LOAD
++                    && a.stencil_load == vk::AttachmentLoadOp::LOAD)
++        })
++    }
++
+     /// The same object with every attachment but a resolve's loaded: a pass's begin again after
+     /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
+     /// which each resolve writes whole, keeps its load.
+@@ -398,14 +414,14 @@ impl Drop for Framebuffer {
+ 
+ /// The last [`KEPT`] values made, by key, each with the number of its last use.
+ pub(crate) struct Kept<K, V> {
+-    entries: Vec<(K, V, u64)>,
++    entries: HashMap<K, (V, u64)>,
+     uses: u64,
+ }
+ 
+-impl<K: PartialEq, V: Clone> Kept<K, V> {
+-    pub(crate) const fn new() -> Kept<K, V> {
++impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
++    pub(crate) fn new() -> Kept<K, V> {
+         Kept {
+-            entries: Vec::new(),
++            entries: HashMap::new(),
+             uses: 0,
+         }
+     }
+@@ -413,23 +429,23 @@ impl<K: PartialEq, V: Clone> Kept<K, V> {
+     pub(crate) fn find(&mut self, key: &K) -> Option<V> {
+         self.uses += 1;
+         let uses = self.uses;
+-        let (_, value, used) = self.entries.iter_mut().find(|(k, _, _)| k == key)?;
++        let (value, used) = self.entries.get_mut(key)?;
+         *used = uses;
+         Some(value.clone())
+     }
+ 
+     /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`].
+     pub(crate) fn keep(&mut self, key: K, value: V) {
+-        if self.entries.len() >= KEPT {
+-            let least = (self.entries.iter().enumerate())
+-                .min_by_key(|(_, (_, _, used))| *used)
+-                .map(|(at, _)| at);
+-            if let Some(at) = least {
+-                self.entries.swap_remove(at);
++        if self.entries.len() >= KEPT && !self.entries.contains_key(&key) {
++            let least = (self.entries.iter())
++                .min_by_key(|(_, (_, used))| *used)
++                .map(|(k, _)| k.clone());
++            if let Some(least) = least {
++                self.entries.remove(&least);
+             }
+         }
+         self.uses += 1;
+-        self.entries.push((key, value, self.uses));
++        self.entries.insert(key, (value, self.uses));
+     }
+ 
+     #[cfg(test)]
+@@ -592,6 +608,7 @@ pub(crate) fn own_inputs(pass: &Pass) -> bool {
+ /// holds until it retires ([`Begun::held`]).
+ pub(crate) struct Begun {
+     held: Arc<BegunHeld>,
++    shape: Shape,
+     clears: Vec<vk::ClearValue>,
+     inputs: bool,
+ }
+@@ -599,7 +616,7 @@ pub(crate) struct Begun {
+ /// The objects of a pass's begins that its command buffer keeps.
+ pub(crate) struct BegunHeld {
+     begin: Arc<Object>,
+-    resume: Arc<Object>,
++    resume: OnceLock<Arc<Object>>,
+     framebuffer: Arc<Framebuffer>,
+ }
+ 
+@@ -616,6 +633,18 @@ impl Begun {
+         self.inputs
+     }
+ 
++    /// Ensures the resumed render pass object is created and kept before ending a render pass for
++    /// an `interrupt()` restart.
++    pub(crate) fn prepare_resume(&self, core: &Arc<Core>) -> Result<(), Error> {
++        if self.held.resume.get().is_some() {
++            return Ok(());
++        }
++        let resumed = self.shape.resumed();
++        let object = lock(&core.render_passes.kept).pass(core, &resumed)?;
++        let _ = self.held.resume.set(object);
++        Ok(())
++    }
++
+     /// Records `vkCmdBeginRenderPass2` of `pass` into `command`; `resumed`, again after the
+     /// encoder ended it early, through the twin that loads every attachment.
+     ///
+@@ -631,7 +660,10 @@ impl Begun {
+     ) {
+         let held = &self.held;
+         let object = match resumed {
+-            true => &held.resume,
++            true => held
++                .resume
++                .get()
++                .expect("prepare_resume must be called before resuming a render pass"),
+             false => &held.begin,
+         };
+         let [width, height] = pass.reach;
+@@ -803,7 +835,6 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+     let inputs = own_inputs(pass);
+     let bound = colors.len().min(IN_PLACE_COLORS as usize);
+     let input_refs = inputs.then(|| colors[..bound].to_vec());
+-    let mut kept = lock(&passes.kept);
+     let shape = Shape {
+         attachments: laid.iter().map(|l| l.described).collect(),
+         colors,
+@@ -812,21 +843,20 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+         depth_stencil,
+         depth_stencil_resolve,
+     };
+-    let resumed = shape.resumed();
+-    let begin = kept.pass(core, &shape)?;
+-    let resume = match resumed == shape {
+-        true => Arc::clone(&begin),
+-        false => kept.pass(core, &resumed)?,
+-    };
+-    drop(kept);
++    let begin = lock(&passes.kept).pass(core, &shape)?;
++    let resume = OnceLock::new();
++    if shape.is_resumed() {
++        let _ = resume.set(Arc::clone(&begin));
++    }
+     let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let framebuffer = framebuffer(core, &resume, &views, pass)?;
++    let framebuffer = framebuffer(core, &begin, &views, pass)?;
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+             resume,
+             framebuffer,
+         }),
++        shape,
+         clears: laid.iter().map(|l| l.clear).collect(),
+         inputs,
+     })
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index e1d9ad06a5677bb82e10a4467ede343a85192ac1..7053cc8c0d46e5a3c1cab81e187b944a289e253e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -110,15 +110,24 @@ fn the_begin_again_loads_everything() {
+     for inputs in [false, true] {
+         let shape = Shape::of(&form(&[A, B], 0, D, D), inputs);
+         let load = vk::AttachmentLoadOp::LOAD;
+-        assert!(shape
+-            .resumed()
+-            .loads()
+-            .iter()
+-            .all(|&ops| ops == (load, load)));
+-        assert!(shape.resumed() == shape.resumed().resumed());
++        let resumed = shape.resumed();
++        assert!(resumed.loads().iter().all(|&ops| ops == (load, load)));
++        assert!(resumed.is_resumed());
++        assert!(resumed == resumed.resumed());
+     }
+ }
+ 
++#[test]
++fn is_resumed_tracks_load_ops() {
++    let shape = Shape::of(&form(&[A, B], 0, D, D), true);
++    // Colour attachments start with stencil_load = DONT_CARE, whereas resumed() sets both load
++    // ops to LOAD on every non-resolve attachment.
++    assert!(!shape.is_resumed());
++    assert!(shape.resumed().is_resumed());
++    let depth_only = Shape::of(&form(&[], 0, D, D), false);
++    assert!(depth_only.is_resumed());
++}
++
+ #[test]
+ fn the_device_keeps_the_last_sixty_four() {
+     let mut kept: Kept<u32, u32> = Kept::new();
+@@ -190,9 +199,9 @@ mod on_device {
+                     "{name}: a device with the loop renders through dynamic rendering alone"
+                 ),
+                 false => {
+-                    // At least the state's object, the pass's begin and its twin that loads, as
+-                    // the pass clears its colour.
+-                    assert!(encoded.render_passes >= 3, "{name}: render pass objects");
++                    // At least the state's compat object and the pass's begin object; the resumed
++                    // twin is created lazily only if the pass is interrupted.
++                    assert!(encoded.render_passes >= 2, "{name}: render pass objects");
+                     assert!(encoded.framebuffers >= 1, "{name}: the pass's framebuffer");
+                 }
+             }

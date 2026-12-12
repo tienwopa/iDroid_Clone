@@ -13,5 +13,22 @@ for t in foundation spawn fork xpcreply xpcburst workloops killed mementry portc
   done
 done
 $IK --root $ROOT --scratch $T/s1 --panel-port 0 /usr/local/bin/metaldev > r.log 2>&1; echo "metaldev without a GPU: exit $? ($(grep -h '^metaldev' r.log | tail -1))"
-$IK --root $ROOT --scratch $T/s1 --panel-port 0 --gpu-record $T/adreno840.igdv /usr/local/bin/metaldev > r.log 2>&1; echo "metaldev with the record: exit $? ($(grep -h '^metaldev' r.log | head -1))"
+if [ "${RECORD_EXPLICIT:-0}" = 1 ] && [ -n "${RECORD_FILE:-}" ]; then
+  rec=$RECORD_FILE
+  $IK --root $ROOT --scratch $T/s1 --panel-port 0 --gpu-record "$rec" /usr/local/bin/metaldev > r.log 2>&1
+  echo "metaldev with record $(basename "$rec"): exit $? ($(grep -h '^metaldev' r.log | head -1))"
+else
+  found_record=0
+  for rec in "${RECORD_DIR:-$T/record}"/*.igdv; do
+    [ -f "$rec" ] || continue
+    found_record=1
+    $IK --root $ROOT --scratch $T/s1 --panel-port 0 --gpu-record "$rec" /usr/local/bin/metaldev > r.log 2>&1
+    echo "metaldev with record $(basename "$rec"): exit $? ($(grep -h '^metaldev' r.log | head -1))"
+  done
+  if [ "$found_record" = 0 ]; then
+    rec=${RECORD_FILE:-$T/adreno840.igdv}
+    $IK --root $ROOT --scratch $T/s1 --panel-port 0 --gpu-record "$rec" /usr/local/bin/metaldev > r.log 2>&1
+    echo "metaldev with record $(basename "$rec"): exit $? ($(grep -h '^metaldev' r.log | head -1))"
+  fi
+fi
 host_stop

@@ -27,11 +27,13 @@ final class DisplayLink {
         }
     }
 
-    /** The surface the layer lies on, or null when there is none. */
-    static synchronized void surface(PanelView view, Surface surface) {
-        if (!LOADED || (surface == null && owner != view)) return;
+    /** The surface the layer lies on, or null when there is none. Returns true on success. */
+    static synchronized boolean surface(PanelView view, Surface surface) {
+        if (!LOADED || (surface == null && owner != view)) return false;
         owner = surface == null ? null : view;
-        setSurface(surface);
+        boolean ok = setSurface(surface);
+        if (!ok && surface != null) owner = null;
+        return ok;
     }
 
     /** The panel's rectangle on that surface, and whether the panel is on. */
@@ -72,9 +74,16 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
-    private static native void setSurface(Surface surface);
+    /** The Android display's observed active refresh rate in Hz, reported to the host. */
+    static synchronized void displayRefreshRate(PanelView view, float hz) {
+        if (view == owner) setDisplayRefreshRate(hz);
+    }
+
+    private static native boolean setSurface(Surface surface);
 
     private static native void setFrameRate(float hz);
+
+    private static native void setDisplayRefreshRate(float hz);
 
     private static native void setAlpha(float alpha);
 

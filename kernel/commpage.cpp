@@ -12,6 +12,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "cpu_topology.h"
 #include "log.h"
 #include "vm.h"
 
@@ -92,8 +93,12 @@ void install() {
   }
   auto* rw = reinterpret_cast<uint8_t*>(vm::kCommpage);
   auto* ro = reinterpret_cast<uint8_t*>(vm::kCommpageRo);
-  int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
-  uint64_t caps = capabilities(ncpu);
+  CpuTopology topo;
+  cpu_topology_discover(&topo);
+  int ncpu_conf = topo.configured_cpus;
+  int ncpu_online = topo.online_cpus;
+  uint8_t clusters = static_cast<uint8_t>(topo.clusters > 255 ? 255 : (topo.clusters < 1 ? 1 : topo.clusters));
+  uint64_t caps = capabilities(ncpu_conf);
   struct sysinfo si;
   sysinfo(&si);
   uint64_t mem = static_cast<uint64_t>(si.totalram) * si.mem_unit;
@@ -103,14 +108,14 @@ void install() {
     put<uint64_t>(p, 0x010, caps);
     put<uint16_t>(p, 0x01E, 3);                        // _COMM_PAGE_THIS_VERSION
     put<uint32_t>(p, 0x020, static_cast<uint32_t>(caps));
-    put<uint8_t>(p, 0x022, static_cast<uint8_t>(ncpu));
+    put<uint8_t>(p, 0x022, static_cast<uint8_t>(ncpu_conf));
     put<uint8_t>(p, 0x024, 14);                        // user page shift 32
     put<uint8_t>(p, 0x025, 14);                        // user page shift 64
     put<uint16_t>(p, 0x026, 64);                       // cache line
-    put<uint8_t>(p, 0x02F, 1);                         // clusters
-    put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));
-    put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu));
-    put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));
+    put<uint8_t>(p, 0x02F, clusters);                  // clusters
+    put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu_online));
+    put<uint8_t>(p, 0x035, static_cast<uint8_t>(ncpu_online));
+    put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu_online));
     put<uint8_t>(p, 0x037, 14);                        // kernel page shift
     put<uint64_t>(p, 0x038, mem);
     put<uint32_t>(p, 0x080, 0xda33d83d);               // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
@@ -130,8 +135,9 @@ void install() {
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
   mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
-  ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
-       (unsigned long long)caps, ncpu, (unsigned long long)mem,
+  ILOG(kLoad, "commpage caps %#llx ncpu %d/%d clusters %u perflevels %d (%s) mem %llu timebase %llu/%llu",
+       (unsigned long long)caps, ncpu_online, ncpu_conf, (unsigned)clusters, topo.nperflevels,
+       cpu_topology_source_name(topo.source), (unsigned long long)mem,
        (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
 }
 

@@ -11,6 +11,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -18,6 +19,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
@@ -52,6 +54,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * keeps moving) the Home Screen is there.
  */
 final class PanelView extends SurfaceView implements SurfaceHolder.Callback, PanelLink.Listener {
+    private static final String TAG = "iDroid";
     /**
      * The rate to ask for with saver off: the guest's own, as it reports it
      * (onRefreshRate). Never raised above it (see saverObserver).
@@ -65,13 +68,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     // A CPU guest beats at ikernel's 60 Hz default (no --refresh is passed where
     // the GPU's host did not start), so going back to its reported rate, never to
     // the peak, keeps its requests at its own rate after saver leaves.
-    private final ContentObserver saverObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ContentObserver saverObserver = new ContentObserver(mainHandler) {
         @Override
         public void onChange(boolean selfChange, Uri uri) {
             boolean saver = saverOnNow();
             if (saver == saverOn) return;
             saverOn = saver;
             applyRate(effectiveHz(saver));
+        }
+    };
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {}
+
+        @Override
+        public void onDisplayRemoved(int displayId) {}
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+            Display display = getDisplay();
+            if (display != null && display.getDisplayId() == displayId) {
+                reportActiveRefreshRate(display);
+            }
         }
     };
     private final float defaultAspect;
@@ -225,12 +244,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onAttachedToWindow();
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
+        DisplayManager dm = getContext().getSystemService(DisplayManager.class);
+        if (dm != null) dm.registerDisplayListener(displayListener, mainHandler);
+        reportActiveRefreshRate(getDisplay());
         int hz = requestedHz;
         if (hz > 0) onRefreshRate(hz);
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        DisplayManager dm = getContext().getSystemService(DisplayManager.class);
+        if (dm != null) dm.unregisterDisplayListener(displayListener);
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -329,7 +353,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             surfaceReady = true;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
         }
-        DisplayLink.surface(this, holder.getSurface());
+        if (DisplayLink.LOADED && !DisplayLink.surface(this, holder.getSurface())) {
+            Log.w(TAG, "display link: failed to attach native surface; using software panel link");
+        }
+        reportActiveRefreshRate(getDisplay());
         placeLayer();
         applyRateNow();
         draw();
@@ -830,6 +857,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean saver = saverOnNow();
         saverOn = saver;
         applyRate(effectiveHz(saver));
+    }
+
+    /** Reports the Android display's observed active refresh rate to the native display link. */
+    private void reportActiveRefreshRate(Display display) {
+        if (display == null) return;
+        float hz = display.getRefreshRate();
+        if (!(hz > 0f)) {
+            Display.Mode mode = display.getMode();
+            if (mode != null) hz = mode.getRefreshRate();
+        }
+        if (hz > 0f) DisplayLink.displayRefreshRate(this, hz);
     }
 
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */

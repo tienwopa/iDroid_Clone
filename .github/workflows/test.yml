@@ -66,7 +66,7 @@ jobs:
       - name: NDK
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
-          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          [ -d "$NDK" ] || (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
@@ -195,13 +195,17 @@ jobs:
       - id: key
         run: |
           INPUTS=$(git ls-files -s -- tests/guest tests/abi 'guest/installer/*.h' \
-            scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py .github/workflows/test.yml)
+            scripts/build-guest.sh scripts/test-abi.sh scripts/abi-compare.py \
+            gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle gpu/env.sh scripts/build-gpu.sh \
+            .github/workflows/test.yml)
           [ -n "$INPUTS" ]
           echo "key=guest-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
-          path: build/guest
+          path: |
+            build/guest
+            build/gpu/bundle/reims-graphics.bundle
           key: ${{ steps.key.outputs.key }}
           lookup-only: true
 
@@ -224,6 +228,16 @@ jobs:
         run: |
           scripts/build-guest.sh
           rm -rf build/guest/*.dSYM
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: build/gpu/bundle/reims-graphics.bundle
+          key: test-bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/test.yml') }}
+      - name: Metal bundle (arm64e, iOS SDK)
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
       # The same ABI tests on this Mac's own XNU: the kept records have to be what it answers.
       - name: ABI tests on XNU
         run: |
@@ -233,6 +247,11 @@ jobs:
         with:
           name: guest
           path: build/guest/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metal-bundle
+          path: build/gpu/bundle/reims-graphics.bundle/
           if-no-files-found: error
 
   guest:
@@ -256,24 +275,33 @@ jobs:
         with:
           name: android-arm64
           path: build
-      # The kept guest programs, or the ones guest-build has just made, which are kept here:
-      # saved and read on Linux alike, and only after guest-build passed (its tests on XNU).
-      # Kept ones that went between guest-kept's look and this (GitHub drops old caches) leave
-      # no artifact to take either, and the download fails: run it again.
+      # The kept guest programs and Metal bundle, or the ones guest-build has just made, which
+      # are kept here: saved and read on Linux alike, and only after guest-build passed (its
+      # tests on XNU). Kept ones that went between guest-kept's look and this (GitHub drops
+      # old caches) leave no artifact to take either, and the download fails: run it again.
       - uses: actions/cache/restore@v6
         id: kept
         with:
-          path: build/guest
+          path: |
+            build/guest
+            build/gpu/bundle/reims-graphics.bundle
           key: ${{ needs.guest-kept.outputs.key }}
       - uses: actions/download-artifact@v8
         if: steps.kept.outputs.cache-hit != 'true'
         with:
           name: guest
           path: build/guest
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: metal-bundle
+          path: build/gpu/bundle/reims-graphics.bundle
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
         with:
-          path: build/guest
+          path: |
+            build/guest
+            build/gpu/bundle/reims-graphics.bundle
           key: ${{ needs.guest-kept.outputs.key }}
       - name: Room for the firmware
         run: |
@@ -303,6 +331,31 @@ jobs:
         run: |
           scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
           time scripts/test-guest.sh
+      - name: Metal device records
+        run: |
+          bundle_dest="$IDROID_LOCAL_DIR/root/System/Library/Extensions/reims-graphics.bundle"
+          rm -rf "$bundle_dest"
+          mkdir -p "$(dirname "$bundle_dest")"
+          cp -R build/gpu/bundle/reims-graphics.bundle "$bundle_dest"
+          chmod 755 "$bundle_dest/reims-graphics"
+          test -x "$bundle_dest/reims-graphics"
+          found=0
+          for rec in gpu/record/*.igdv; do
+            [ -f "$rec" ] || continue
+            found=1
+            echo "== metaldev with $rec"
+            set +e
+            out=$(scripts/run.sh --gpu-record "$PWD/$rec" /usr/local/bin/metaldev 2>&1)
+            rc=$?
+            set -e
+            echo "$out"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::metaldev failed for $rec (exit $rc)"
+              exit "$rc"
+            fi
+            echo "$out" | grep -q '^metaldev: done$'
+          done
+          [ "$found" = 1 ]
       - name: ABI tests, ikernel against XNU's records
         run: scripts/test-abi.sh
       - name: Basic operations, base against head

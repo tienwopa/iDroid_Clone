@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:45:05 +0000
+Subject: [PATCH] Decouple R32Float ChannelWrite::OrderedAdd from raster-order
+
+Allow single-sample R32Float additive blends (One/One/Add) without
+native COLOR_ATTACHMENT_BLEND support to lower in the fragment shader
+over own-inputs attachment reads both with and without
+VK_EXT_rasterization_order_attachment_access:
+
+1. Ordered own-inputs (subpassLoad) when
+   RasterizationOrderColorAttachmentAccess is enabled and
+   input_attachments are provided.
+2. Unordered own-inputs (subpassLoad with
+   PrecisionNote::UnorderedFetchWithinDraw) when input_attachments are
+   provided without raster-order, paired with per-triangle draw
+   splitting and in-pass barriers in render_encoder::separate_fetch_triangles.
+
+Keep the existing !AttachmentFeedbackLoopLayout and attachment <
+IN_PLACE_COLORS guards so dynamic-rendering / unordered feedback-loop
+profiles continue to refuse unsupported R32Float blends where the
+runtime cannot order overlapping primitives within a draw. Gate the
+RasterizationOrderColorAttachmentAccess requirement in compile.rs on
+the profile enabling it. Bump SEMANTICS_VERSION to 2435.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../src/lower/stage_io/color_write.rs         |  10 ++
+ .../metal2vulkan/src/pipeline/color_writes.rs |   4 -
+ crates/metal2vulkan/src/pipeline/compile.rs   |  15 ++-
+ .../tests/engine_extended_range/targets.rs    | 101 +++++++++++++-----
+ 5 files changed, 96 insertions(+), 36 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 1a23aa574e95a79211f89a3082241d62ff064ae8..9a7914d7a72cb535c1def0239ad380a1b80d175c 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2434;
++pub const SEMANTICS_VERSION: u32 = 2435;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/color_write.rs b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
+index 3f070e9e7d86ad100b5d3010b9115f82e773a903..a9140113580df223627e17ea9aad879826537cc7 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/color_write.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/color_write.rs
+@@ -62,6 +62,7 @@ pub(crate) fn plan(
+         return Ok(());
+     };
+     if rules[0] == Some(ChannelWrite::OrderedAdd) {
++        use crate::device::VkFeature;
+         use crate::pipeline::sym::{PushField, SampledType};
+         if !cx.inputs.input_attachments.contains_key(&color) {
+             return Err(crate::error::Error::NeedsInput(
+@@ -74,11 +75,20 @@ pub(crate) fn plan(
+             )
+             .into());
+         }
++        let ordered = cx
++            .profile
++            .fields()
++            .enabled
++            .features
++            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess);
+         cx.families
+             .fragment
+             .inputs
+             .insert(color, SampledType::Float);
+         cx.families.fragment.in_place_colors.insert(color, false);
++        if !ordered {
++            cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
++        }
+         cx.push.insert(PushField::FetchedColor {
+             color,
+             texels: SampledType::Float,
+diff --git a/crates/metal2vulkan/src/pipeline/color_writes.rs b/crates/metal2vulkan/src/pipeline/color_writes.rs
+index b05ec2bd41adbe9062f844bcf31192177bd63a73..a72196bafb17bd7cd5054303e7c8fea711704a5d 100644
+--- a/crates/metal2vulkan/src/pipeline/color_writes.rs
++++ b/crates/metal2vulkan/src/pipeline/color_writes.rs
+@@ -125,10 +125,6 @@ fn metal_rules(
+             crate::vk::Format::R32_SFLOAT,
+             FormatUsage::ColorAttachmentBlend,
+         )
+-        && p.fields()
+-            .enabled
+-            .features
+-            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
+         && !p
+             .fields()
+             .enabled
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index dc4dadb06cbfa98613966288239841559d8b0343..3c8b5306b8aabbca4f682759dc23d46030a82ee4 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -3184,11 +3184,16 @@ fn lower_bounded<K>(
+         unbound,
+     );
+     let mut requirements = module.requirements.clone();
+-    if interface
+-        .io
+-        .color_writes
+-        .values()
+-        .any(|rules| rules[0] == Some(crate::pipeline::lower_inputs::ChannelWrite::OrderedAdd))
++    if p.fields()
++        .enabled
++        .features
++        .contains(&crate::device::VkFeature::RasterizationOrderColorAttachmentAccess)
++        && !interface.in_place_colors.is_empty()
++        && interface
++            .io
++            .color_writes
++            .values()
++            .any(|rules| rules[0] == Some(crate::pipeline::lower_inputs::ChannelWrite::OrderedAdd))
+     {
+         requirements
+             .features
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 55430af7ba764d3d724c1e79d89e94b7448b5e5b..9475208c907f2d48ab207c37eef9c8c94ab01996 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1398,18 +1398,40 @@ fn uncovered_two_plane_and_bgr10_blends_require_own_inputs() {
+ #[test]
+ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+     use crate::device::{Device, VkExtension, VkFeature};
++    use crate::pipeline::artifact::PrecisionNote;
++    use crate::pipeline::sym::PushField;
+     let Some(bc) = fixture() else { return };
+-    let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
+-    desc.features
+-        .remove(&VkFeature::AttachmentFeedbackLoopLayout);
+-    desc.extensions
+-        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
+     let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
+-    for (native, ordered) in [(false, false), (false, true), (true, false), (true, true)] {
++
++    for (label, native, ordered, feedback_loop) in [
++        ("ordered-own-inputs", false, true, false),
++        ("unordered-own-inputs", false, false, false),
++        ("feedback-loop-no-raster-order", false, false, true),
++        ("native-no-order", true, false, false),
++        ("native-ordered", true, true, false),
++    ] {
++        let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
++        if feedback_loop {
++            desc.extensions
++                .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
++            desc.features
++                .insert(VkFeature::AttachmentFeedbackLoopLayout);
++        } else {
++            desc.extensions
++                .remove(&VkExtension::ExtAttachmentFeedbackLoopLayout);
++            desc.features
++                .remove(&VkFeature::AttachmentFeedbackLoopLayout);
++        }
+         if ordered {
+-            desc.features.insert(VkFeature::RasterizationOrderColorAttachmentAccess);
++            desc.extensions
++                .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
++            desc.features
++                .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
+         } else {
+-            desc.features.remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
++            desc.extensions
++                .remove(&VkExtension::ExtRasterizationOrderAttachmentAccess);
++            desc.features
++                .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
+         }
+         let flags = &mut desc
+             .formats
+@@ -1423,37 +1445,64 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
+         } else {
+             flags.as_raw() & !bit
+         });
+-        let dev = Device::from_queries(desc.clone()).unwrap();
++        let dev = Device::from_queries(desc).unwrap();
+         let p = dev.profile();
+         let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
+         let mut inputs = fragment_inputs(&r, p);
+-        if ordered && !native {
+-            assert!(matches!(
+-                compile_with(&bc, "rt6_fill_rgba32float", p, &inputs),
+-                Err(Error::NeedsInput(RuntimeInput::OrderedColorInput))
+-            ));
++        if !native && !feedback_loop {
++            assert!(
++                matches!(
++                    compile_with(&bc, "rt6_fill_rgba32float", p, &inputs),
++                    Err(Error::NeedsInput(RuntimeInput::OrderedColorInput))
++                ),
++                "{label}: without input_attachments must request OrderedColorInput"
++            );
++            inputs.input_attachments =
++                crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
+         }
+-        inputs.input_attachments =
+-            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
+-        let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs).unwrap();
++        let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs)
++            .unwrap_or_else(|e| panic!("{label}: {e}"));
+         let linked = link(&[&v, &f], &render(&r), p);
+-        if !native && !ordered {
+-            assert!(f.interface.in_place_colors.is_empty());
+-            assert!(matches!(linked, Err(Error::Unsupported(_))));
++        if !native && feedback_loop {
++            assert!(
++                f.interface.in_place_colors.is_empty(),
++                "{label}: feedback-loop profile does not use own-inputs"
++            );
++            assert!(
++                matches!(linked, Err(Error::Unsupported(_))),
++                "{label}: unordered feedback-loop R32Float add must refuse, got {linked:?}"
++            );
+             continue;
+         }
+-        let linked = linked.unwrap();
++        let linked = linked.unwrap_or_else(|e| panic!("{label} link: {e}"));
+         let color = linked.graphics.as_ref().unwrap().color_attachments[0].unwrap();
+-        assert_eq!(color.format, vk::Format::R32_SFLOAT);
+-        assert_eq!(color.blend.is_some(), native);
++        assert_eq!(color.format, vk::Format::R32_SFLOAT, "{label}");
++        assert_eq!(color.blend.is_some(), native, "{label}");
+         assert_eq!(
+             f.requirements
+                 .features
+                 .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
+-            !native
++            !native && ordered,
++            "{label}"
++        );
++        assert_eq!(!f.interface.in_place_colors.is_empty(), !native, "{label}");
++        assert_eq!(
++            f.interface
++                .push
++                .fields
++                .iter()
++                .any(|pf| matches!(pf.field, PushField::FetchedColor { color: 0, .. })),
++            !native,
++            "{label}"
++        );
++        assert_eq!(
++            f.precision
++                .contains(&PrecisionNote::UnorderedFetchWithinDraw),
++            !native && !ordered,
++            "{label}"
+         );
+-        assert_eq!(!f.interface.in_place_colors.is_empty(), !native);
+         let words = relocate(&f, &linked.table).unwrap();
+-        check_words_valid(&words, &f.requirements, p).unwrap();
++        check_words_valid(&words, &f.requirements, p)
++            .unwrap_or_else(|e| panic!("{label} L3: {e}"));
+     }
+ }

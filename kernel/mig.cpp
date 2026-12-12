@@ -164,7 +164,14 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu_conf() {
+  long n = sysconf(_SC_NPROCESSORS_CONF);
+  return static_cast<int>(n > 0 ? n : 1);
+}
+int ncpu_online() {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? static_cast<int>(n) : ncpu_conf();
+}
 uint64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -175,8 +182,10 @@ uint64_t memsize() {
 uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
-      int32_t v[12] = {ncpu(), ncpu(), static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
-                       0x0100000C, 2, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
+      const int max_cpus = ncpu_conf();
+      const int avail_cpus = ncpu_online();
+      int32_t v[12] = {max_cpus, avail_cpus, static_cast<int32_t>(memsize() > 0x80000000ull ? 0x80000000u : memsize()),
+                       0x0100000C, 2, 0, avail_cpus, max_cpus, avail_cpus, max_cpus, 0, 0};
       uint64_t mm = memsize();
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;

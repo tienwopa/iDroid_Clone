@@ -10,6 +10,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "cpu_topology.h"
 #include "darwin.h"
 #include "identity.h"
 #include "loader.h"
@@ -44,7 +45,35 @@ struct Entry {
   Getter get;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+int ncpu_conf() {
+  long n = sysconf(_SC_NPROCESSORS_CONF);
+  return static_cast<int>(n > 0 ? n : 1);
+}
+int ncpu_online() {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? static_cast<int>(n) : ncpu_conf();
+}
+const CpuTopology& cpu_topo() {
+  static const CpuTopology topo = [] {
+    CpuTopology t{};
+    cpu_topology_discover(&t);
+    return t;
+  }();
+  return topo;
+}
+int perflevel0_online() {
+  return cpu_topology_perflevel0_online_at("/sys/devices/system/cpu", &cpu_topo(), ncpu_online());
+}
+int perflevel1_online() {
+  const CpuTopology& t = cpu_topo();
+  if (t.nperflevels < 2) return 0;
+  const int onln = ncpu_online();
+  int rem = onln - perflevel0_online();
+  if (rem < 0) rem = 0;
+  int e = cpu_topology_count_online_at("/sys/devices/system/cpu", &t.e_mask,
+                                       t.e_cpus < rem ? t.e_cpus : rem);
+  return e > onln ? onln : e;
+}
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -122,18 +151,18 @@ const Entry kEntries[] = {
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
     {"hw.machine", {6, 1}, [] { return str(loader::is_macos() ? "arm64" : identity::get().machine); }},
     {"hw.model", {6, 2}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().board); }},
-    {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
+    {"hw.ncpu", {6, 3}, [] { return i32(ncpu_conf()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
     {"hw.usermem", {6, 6}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
     {"hw.pagesize", {6, 7}, [] { return i64(16384); }},
     {"hw.memsize", {6, 24}, [] { return i64(memsize()); }},
-    {"hw.availcpu", {6, 25}, [] { return i32(ncpu()); }},
-    {"hw.activecpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.availcpu", {6, 25}, [] { return i32(ncpu_online()); }},
+    {"hw.activecpu", {0}, [] { return i32(ncpu_online()); }},
+    {"hw.physicalcpu", {0}, [] { return i32(ncpu_online()); }},
+    {"hw.physicalcpu_max", {0}, [] { return i32(ncpu_conf()); }},
+    {"hw.logicalcpu", {0}, [] { return i32(ncpu_online()); }},
+    {"hw.logicalcpu_max", {0}, [] { return i32(ncpu_conf()); }},
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
     {"hw.cpusubtype", {0}, [] { return i32(2); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
@@ -147,11 +176,23 @@ const Entry kEntries[] = {
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return i32(cpu_topo().nperflevels); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(perflevel0_online()); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(perflevel0_online()); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] {
+      const CpuTopology& t = cpu_topo();
+      return i32(t.nperflevels >= 2 ? t.p_cpus : ncpu_conf());
+    }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] {
+      const CpuTopology& t = cpu_topo();
+      return i32(t.nperflevels >= 2 ? t.p_cpus : ncpu_conf());
+    }},
+    {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
+    {"hw.perflevel1.physicalcpu", {0}, [] { return i32(perflevel1_online()); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return i32(perflevel1_online()); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo().e_cpus); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo().e_cpus); }},
+    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -175,8 +216,13 @@ constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 const Entry* by_name(const char* n, size_t len) {
-  for (const auto& e : kEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+  for (const auto& e : kEntries) {
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) {
+      if (len > 14 && memcmp(e.name, "hw.perflevel1.", 14) == 0 && cpu_topo().nperflevels < 2)
+        return nullptr;
+      return &e;
+    }
+  }
   return nullptr;
 }
 

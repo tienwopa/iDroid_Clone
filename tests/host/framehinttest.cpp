@@ -21,7 +21,8 @@ namespace {
 // What the test's hint service is: its cap, the sessions it takes, and this process's threads.
 struct Fake {
   std::vector<int32_t> threads;
-  std::vector<int32_t> workers;  // the library's threads among them
+  std::vector<int32_t> workers;        // the library's threads among them
+  std::vector<int32_t> frame_threads;  // frame-critical threads (e.g. reims-vgpu.wind, m2v-submit)
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -42,6 +43,11 @@ int32_t seam_self() { return g->self; }
 bool seam_library_thread(int32_t tid) {
   for (int32_t worker : g->workers)
     if (worker == tid) return true;
+  return false;
+}
+bool seam_frame_thread(int32_t tid) {
+  for (int32_t ft : g->frame_threads)
+    if (ft == tid) return true;
   return false;
 }
 void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
@@ -75,6 +81,7 @@ FrameHint::Seams test_seams() {
   seams.now = seam_now;
   seams.self = seam_self;
   seams.library_thread = seam_library_thread;
+  seams.frame_thread = seam_frame_thread;
   seams.create = seam_create;
   seams.update_target = seam_update_target;
   seams.report = seam_report;
@@ -230,6 +237,23 @@ void test_recreate_without_set_threads() {
         "without setThreads, recreate with the new full set");
 }
 
+void test_frame_threads_prioritized_under_cap() {
+  Fake fake;
+  g = &fake;
+  fake.self = 130;
+  fake.cap = 5;
+  fake.refuse_above = 5;
+  // Simulate Android 5-thread ADPF cap with host threads, background library workers, and
+  // frame-critical threads (where reims-vgpu.wind/rt-h are also classified as library_thread).
+  fake.workers = {201, 202, 203, 204, 301, 302};
+  fake.frame_threads = {203, 204, 401, 402};  // e.g. reims-vgpu.wind, rt-h, m2v-submit, m2v-complete
+  fake.threads = {101, 102, 103, 130, 201, 202, 203, 204, 301, 302, 401, 402};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  check(fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({130, 203, 204, 401, 402}),
+        "self and frame-critical threads fill the 5-thread cap ahead of generic host and worker threads");
+}
+
 }  // namespace
 
 int main() {
@@ -240,6 +264,7 @@ int main() {
   test_all_refused_is_not_retried();
   test_growth_after_a_session();
   test_recreate_without_set_threads();
+  test_frame_threads_prioritized_under_cap();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

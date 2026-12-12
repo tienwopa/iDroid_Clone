@@ -1,0 +1,37 @@
+Collected Sun Dec 13 01:49:15 GMT+03:00 2026
+
+- iDroid: 0.0-348-g59faa24
+- Device: samsung SM-S721B (r12s)
+- SoC: Samsung s5e9945
+- Android: 17 (API 37)
+- ROM: CP2A.260605.016.S721BXXSGEZK1
+- Kernel: 6.1.162-android14-11
+- Memory: 7.6 GB
+- CPU: ok
+- Setup: done, firmware installed
+
+files/:
+  .ikernel-shm/
+  battery.sock  0 bytes  2026-12-13 01:48:17
+  battery.sock.lock  0 bytes  2026-12-13 01:16:01
+  camera-capabilities.json  280 bytes  2026-12-13 01:48:16
+  camera-provider/
+  disks/
+  firmware/
+  fwprep-camera.log  0 bytes  2026-12-13 01:48:16
+  fwprep-job.log  0 bytes  2026-12-13 01:48:15
+  fwprep-registry.log  0 bytes  2026-12-13 01:48:15
+  fwprep.log  0 bytes  2026-12-13 01:10:57
+  gpu/
+  gpu-driver  94 bytes  2026-12-13 01:48:17
+  gpu-host.log  58620 bytes  2026-12-13 01:49:09
+  gpu-probe.log  5964 bytes  2026-12-13 00:31:31
+  haptic.sock  0 bytes  2026-12-13 01:48:15
+  ikernel.log  225027 bytes  2026-12-13 01:48:48
+  network-v4  16 bytes  2026-12-13 01:48:15
+  quick-actions.fifo  0 bytes  2026-12-13 01:16:04
+  root/
+  torch.sock  0 bytes  2026-12-13 01:48:17
+  torch.sock.lock  0 bytes  2026-12-13 01:16:02
+  volume.sock  0 bytes  2026-12-13 01:48:20
+  volume.sock.lock  0 bytes  2026-12-13 01:18:02

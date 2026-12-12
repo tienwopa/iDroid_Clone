@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:40:16 +0000
+Subject: [PATCH] Android: allow the host to set the display's refresh rate
+
+Android's native/android.rs hardcoded REFRESH_HZ = 60.0 in host_screens(),
+capping iOS presentation to 60 Hz on 120 Hz LTPO panels (such as Samsung
+Exynos 2400/2400e devices).
+
+Add rvg_android_set_refresh_hz(double refresh_hz) to store a dynamic
+refresh_hz in Given and report it from host_screens() with 60.0 Hz as
+the fallback when unset or out of range. On other hosts it is a no-op.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  4 ++++
+ crates/reims-vgpu-c/src/window.rs             | 14 ++++++++++++
+ crates/reims-vgpu-window/src/lib.rs           |  2 ++
+ crates/reims-vgpu-window/src/native.rs        |  2 +-
+ .../reims-vgpu-window/src/native/android.rs   | 22 +++++++++++++++----
+ crates/reims-vgpu/src/lib.rs                  |  2 ++
+ 6 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 49d10aebf6ae6a4f515e543df62e931aa7bab466..25d79c50d9a6342421f716a428efd0772e29e2b3 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -788,6 +788,10 @@ void rvg_android_set_native_window(void *a_native_window);
+  * alive while the display uses it. False means the display did not take the window. */
+ bool rvg_android_replace_native_window(void *a_native_window);
+ 
++/* Set the refresh rate in Hz reported by Android's host screen (default 60.0).
++ * Non-finite or out-of-range values are ignored. On other OSes this does nothing. */
++void rvg_android_set_refresh_hz(double refresh_hz);
++
+ // A new graphics device, its region mapped and zeroed, its threads started, with a window for
+ // each display where the config gives them. Its config and window configs are read, with their
+ // tables, before any table is the library's: a struct_size refusal runs no destroy, and a later
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index cd5cea0b5bb22aead9486c5cedd04bed9b763bfa..b06409af9f6a80b9ccd35d37bba14f266cd299a8 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -381,5 +381,19 @@ pub unsafe extern "C" fn rvg_android_replace_native_window(a_native_window: *mut
+     })
+ }
+ 
++/// Sets the refresh rate in Hz reported by Android's host screen. On other hosts
++/// this is a no-op.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_set_refresh_hz(refresh_hz: f64) {
++    ffi::export(|| {
++        #[cfg(target_os = "android")]
++        reims_vgpu::set_android_refresh_hz(refresh_hz);
++        #[cfg(not(target_os = "android"))]
++        {
++            let _ = refresh_hz;
++        }
++    })
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index d084e8964a5d4d5a603cdbcb1f03f8e13174bc18..1011f72620e236c5941385b51d7c9387f32272e2 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -90,6 +90,8 @@ pub use native::replace_native_window;
+ /// (`native/android.rs`).
+ #[cfg(target_os = "android")]
+ pub use native::set_native_window;
++#[cfg(target_os = "android")]
++pub use native::set_refresh_hz;
+ pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+index 29a6cc72cb6bc4dec93e7bf911aceed2261c5f37..19c0182e6046a0df316ef35c5d99d9e59d1a0a37 100644
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -40,7 +40,7 @@ pub(crate) use android::{
+     Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+ };
+ #[cfg(target_os = "android")]
+-pub use android::{replace_native_window, set_native_window};
++pub use android::{replace_native_window, set_native_window, set_refresh_hz};
+ #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+ pub(crate) use macos::sdl as sdl_os;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index acb2e7e9352307793e67e2891988cd52f4d4da63..9a2e4dddfcc543f18e84ca278e98f7048bda6e72 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -163,6 +163,8 @@ struct Given {
+     window: Option<NativeWindow>,
+     /// Its size in pixels as it was given: the host's one screen's ([`host_screens`]).
+     pixels: Option<(u32, u32)>,
++    /// The display's refresh rate in Hz, when reported by the host (`None` -> [`REFRESH_HZ`]).
++    refresh_hz: Option<f64>,
+     /// The display using the host's window, while its render thread lives.
+     active: Weak<Window>,
+ }
+@@ -171,6 +173,7 @@ struct Given {
+ static GIVEN: Mutex<Given> = Mutex::new(Given {
+     window: None,
+     pixels: None,
++    refresh_hz: None,
+     active: Weak::new(),
+ });
+ 
+@@ -194,6 +197,13 @@ pub unsafe fn set_native_window(window: *mut c_void) {
+     drop(before);
+ }
+ 
++/// Sets the refresh rate in Hz reported by [`host_screens`].
++pub fn set_refresh_hz(hz: f64) {
++    if hz.is_finite() && (10.0..=480.0).contains(&hz) {
++        GIVEN.lock().refresh_hz = Some(hz);
++    }
++}
++
+ /// Switches the active display to a fresh window and waits for the old Vulkan surface
+ /// and swapchain to be destroyed. Returns false if the display cannot take it.
+ ///
+@@ -403,16 +413,20 @@ pub(crate) fn now() -> MonoTime {
+ }
+ 
+ /// The host's screens: one of the size the window the host gave last had when it was given, a
+-/// pixel a point, at [`REFRESH_HZ`]; none where the host gave no window.
++/// pixel a point, at the host-reported refresh rate (or [`REFRESH_HZ`] if unset); none where the
++/// host gave no window.
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+-    let pixels = GIVEN.lock().pixels;
++    let given = GIVEN.lock();
++    let pixels = given.pixels;
++    let refresh_hz = given.refresh_hz.unwrap_or(REFRESH_HZ);
++    drop(given);
+     pixels
+         .map(|pixels| HostScreen {
+             id: 0,
+             pixels,
+             scale: 1.0,
+-            refresh_hz: REFRESH_HZ,
+-            rates_hz: vec![REFRESH_HZ],
++            refresh_hz,
++            rates_hz: vec![refresh_hz],
+         })
+         .into_iter()
+         .collect()
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 9fc1a3b8bedf24fa160bb5e2281ddab3508d8488..cf974b02160d97286ad2b20ab886563b7436c677 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -65,6 +65,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+ /// `rvg_android_set_native_window`.
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::set_native_window as set_android_native_window;
++#[cfg(target_os = "android")]
++pub use reims_vgpu_window::set_refresh_hz as set_android_refresh_hz;
+ pub use reims_vgpu_window::{
+     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
+     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,

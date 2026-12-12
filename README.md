@@ -87,7 +87,7 @@ The in-app setup guide checks your device automatically. See
 | **Kernel** | Linux 5.13 or later (5.10 on some devices) |
 | **Memory** | 8 GB RAM |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno); falls back to CPU rendering otherwise |
+| **GPU** | Optional — Vulkan hardware rendering on supported GPUs (Qualcomm Adreno, supported ARM Mali, and experimental Samsung Xclipse 940 on Exynos 2400 / 2400e); falls back to CPU rendering otherwise |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started

@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "google-labs-stitch[bot]"
+ <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 20:51:33 +0000
+Subject: [PATCH] Allow Samsung proprietary driver for non-coherent
+ host-pointer imports
+
+On Samsung Exynos 2400 / 2400e + Xclipse 940 devices reporting
+VK_DRIVER_ID_SAMSUNG_PROPRIETARY, metal2vulkan-runtime previously
+restricted imports.non_coherent_host_import to
+vk::DriverId::ARM_PROPRIETARY. Whenever Samsung's Vulkan driver offers
+only non-coherent host-pointer memory types for cross-process memfd
+mappings, Xclipse fell back to CPU-copied buffers in reims-vgpu,
+causing per-commit copy stalls and extra RAM pressure.
+
+Extract a pure helper allows_non_coherent_host_import() in device.rs
+matching both vk::DriverId::ARM_PROPRIETARY and
+vk::DriverId::SAMSUNG_PROPRIETARY on aarch64 Android with active Shared
+Coherence, update doc comments in device.rs and import.rs, and add
+offline host unit tests covering driver, platform, and coherence
+combinations.
+
+The underlying host_type_for selection (preferring HOST_COHERENT first),
+memory::import in-place vkMapMemory verification, Coherence range
+tracking, and reims-vgpu escaped-import declarations are already
+vendor-agnostic.
+
+Upstream-Status: Pending
+Signed-off-by: google-labs-stitch[bot] <315546542+google-labs-stitch[bot]@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 35 ++++++++++++++-----
+ crates/metal2vulkan-runtime/src/import.rs     |  6 ++--
+ .../metal2vulkan-runtime/src/tests/import.rs  | 29 +++++++++++++++
+ 3 files changed, 60 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..7988b71acae3f3957af754a938d207f7dfae9ca2 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -980,14 +980,11 @@ impl Device {
+         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
+         // recorded the other way writes the same bytes on a driver without the fault.
+         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+-        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+-        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+-        // all virtual aliases of the same physical page (including cross-process memfd mappings),
+-        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
+-        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
+-        imports.non_coherent_host_import = cfg!(all(target_os = "android", target_arch = "aarch64"))
+-            && coherence.is_some()
+-            && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
++        imports.non_coherent_host_import = allows_non_coherent_host_import(
++            cfg!(all(target_os = "android", target_arch = "aarch64")),
++            coherence.is_some(),
++            vulkan12.driver_id,
++        );
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -2252,3 +2249,25 @@ impl Drop for Core {
+         }
+     }
+ }
++
++/// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` memory type
++/// mapped in-place via `vkMapMemory` and maintained by `Coherence`.
++///
++/// On aarch64 Android with ARM's proprietary Mali or Samsung's proprietary Xclipse driver,
++/// data caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
++/// Point of Coherency covers all virtual aliases of the same physical page (including
++/// cross-process `memfd` mappings), and `vkMapMemory` maps `HOST_ALLOCATION_EXT` imports
++/// in-place at the caller's pointer (verified dynamically in `memory::import`). Keep
++/// `HOST_COHERENT`-only everywhere else.
++pub(crate) fn allows_non_coherent_host_import(
++    is_android_aarch64: bool,
++    has_coherence: bool,
++    driver_id: vk::DriverId,
++) -> bool {
++    is_android_aarch64
++        && has_coherence
++        && matches!(
++            driver_id,
++            vk::DriverId::ARM_PROPRIETARY | vk::DriverId::SAMSUNG_PROPRIETARY
++        )
++}
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 099d24eddee338996c6ff5ba616ad7f4c9adb6c3..71856706be2fffad68af013da3dcef7b0ae47609 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -92,7 +92,8 @@ pub(crate) struct Imports {
+     pub(crate) host_cached: u32,
+     /// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` type mapped
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+-    /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
++    /// aarch64 Android PIPT caches + ARM proprietary Mali or Samsung proprietary Xclipse drivers
++    /// with active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+@@ -935,7 +936,8 @@ impl Device {
+     /// (`vkGetMemoryHostPointerPropertiesEXT`) offers that is host-visible and host-coherent and
+     /// that the buffer's memory requirements list. When none is host-coherent and
+     /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches + ARM proprietary Mali
+-    /// driver with active Shared `Coherence`), it falls back to the first host-visible type
++    /// or Samsung proprietary Xclipse drivers with active Shared `Coherence`), it falls back to
++    /// the first host-visible type
+     /// (preferring host-cached), maps the imported `VkDeviceMemory` whole via `vkMapMemory`, and
+     /// verifies the returned mapping pointer matches `pointer` in-place before accepting the
+     /// import. Returns the block with the index of that type. Every refusal comes before any
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index 3921917a2956d3bcbf128536e7e2bc24e97326e4..dcf518a6d870b85748fbd2a7d469034375cf170f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -306,6 +306,35 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
+     );
+ }
+ 
++/// Non-coherent host-pointer imports are allowed only on aarch64 Android with active Shared
++/// coherence and either ARM Mali (`ARM_PROPRIETARY`) or Samsung Xclipse (`SAMSUNG_PROPRIETARY`).
++#[test]
++fn allows_non_coherent_host_import_gate_matches_arm_and_samsung_only() {
++    use crate::device::allows_non_coherent_host_import;
++    use ash::vk::DriverId;
++
++    for driver in [DriverId::ARM_PROPRIETARY, DriverId::SAMSUNG_PROPRIETARY] {
++        assert!(allows_non_coherent_host_import(true, true, driver));
++        assert!(!allows_non_coherent_host_import(true, false, driver));
++        assert!(!allows_non_coherent_host_import(false, true, driver));
++        assert!(!allows_non_coherent_host_import(false, false, driver));
++    }
++
++    for driver in [
++        DriverId::QUALCOMM_PROPRIETARY,
++        DriverId::MESA_TURNIP,
++        DriverId::MESA_RADV,
++        DriverId::NVIDIA_PROPRIETARY,
++        DriverId::INTEL_OPEN_SOURCE_MESA,
++        DriverId::IMAGINATION_PROPRIETARY,
++    ] {
++        assert!(!allows_non_coherent_host_import(true, true, driver));
++        assert!(!allows_non_coherent_host_import(true, false, driver));
++        assert!(!allows_non_coherent_host_import(false, true, driver));
++        assert!(!allows_non_coherent_host_import(false, false, driver));
++    }
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::memory::Release;

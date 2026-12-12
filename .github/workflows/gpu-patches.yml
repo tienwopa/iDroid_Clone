@@ -14,16 +14,20 @@ on:
     branches: [main, 'ci/**']
     paths:
       - 'gpu/patches/**'
+      - 'gpu/host/**'
       - 'gpu/sources.lock'
       - 'gpu/env.sh'
+      - 'scripts/build-gpu.sh'
       - 'scripts/gpu-sources.sh'
       - 'scripts/test-gpu-patches.sh'
       - '.github/workflows/gpu-patches.yml'
   pull_request:
     paths:
       - 'gpu/patches/**'
+      - 'gpu/host/**'
       - 'gpu/sources.lock'
       - 'gpu/env.sh'
+      - 'scripts/build-gpu.sh'
       - 'scripts/gpu-sources.sh'
       - 'scripts/test-gpu-patches.sh'
       - '.github/workflows/gpu-patches.yml'
@@ -36,10 +40,14 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  NDK_VERSION: 29.0.14206865
+  VULKAN_SDK_VERSION: 1.4.363.1
+
 jobs:
   series:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -49,15 +57,55 @@ jobs:
             ~/.cargo/git
             build/gpu-patches/target-metal2vulkan
             build/gpu-patches/target-reims-vgpu
-          key: gpu-patches-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
-          restore-keys: gpu-patches-
+            build/gpu-patches/reims-vgpu/target/aarch64-linux-android
+            build/gpu-patches/spirv-tools
+          key: gpu-patches-v3-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/host/**') }}
+          restore-keys: gpu-patches-v3-
+      - name: Host tools and Android NDK
+        run: |
+          set -euo pipefail
+          # Pinned LLVM 21 assembler for portable `.ll` shader fixtures.
+          if ! command -v llvm-as-21 >/dev/null 2>&1; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+              | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
+            sudo apt-get update -q
+            sudo apt-get install -y -q llvm-21
+          fi
+          llvm-as-21 --version
+          echo "METAL2VULKAN_LLVM_AS=$(command -v llvm-as-21)" >> "$GITHUB_ENV"
+          echo "METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1" >> "$GITHUB_ENV"
+
+          # Current SPIRV-Tools (Ubuntu 24.04's spirv-tools 2025.1~rc1 has a false-positive
+          # VUID-CullPrimitiveEXT-CullPrimitiveEXT-07036 rejection on mesh shader fixtures).
+          SPIRV_BIN="$PWD/build/gpu-patches/spirv-tools/$VULKAN_SDK_VERSION/bin"
+          if [ ! -x "$SPIRV_BIN/spirv-val" ]; then
+            mkdir -p "$SPIRV_BIN"
+            curl -fsSL "https://sdk.lunarg.com/sdk/download/$VULKAN_SDK_VERSION/linux/vulkansdk-linux-x86_64-$VULKAN_SDK_VERSION.tar.xz" \
+              | tar -xJf - -C "$SPIRV_BIN" --strip-components=3 --wildcards \
+                  '*/x86_64/bin/spirv-val' '*/x86_64/bin/spirv-dis' '*/x86_64/bin/spirv-as'
+          fi
+          "$SPIRV_BIN/spirv-val" --version
+          echo "$SPIRV_BIN" >> "$GITHUB_PATH"
+          echo "METAL2VULKAN_SPIRV_VAL=$SPIRV_BIN/spirv-val" >> "$GITHUB_ENV"
+
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
       - name: The series apply and read as saved
         run: scripts/test-gpu-patches.sh series
       - name: Toolchains
         run: |
           # The ones the sources' rust-toolchain.toml files name.
           for d in build/gpu-patches/metal2vulkan build/gpu-patches/reims-vgpu; do
-            (cd $d && rustup toolchain install)
+            (cd "$d" && rustup toolchain install)
           done
+          (cd build/gpu-patches/reims-vgpu && rustup target add aarch64-linux-android)
       - name: Each commit compiles
         run: scripts/test-gpu-patches.sh commits
+      - name: Host unit tests
+        run: scripts/test-gpu-patches.sh tests
+      - name: Android cross-compile (aarch64-linux-android)
+        run: scripts/test-gpu-patches.sh android
