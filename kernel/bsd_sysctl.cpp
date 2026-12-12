@@ -6,6 +6,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -244,7 +245,7 @@ bool location_reader() {
   if (strcmp(checked, g_exe_path) != 0) {
     char value[8];
     allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
-    snprintf(checked, sizeof checked, "%s", g_exe_path);
+    std::snprintf(checked, sizeof checked, "%s", g_exe_path);
   }
   return allowed;
 }

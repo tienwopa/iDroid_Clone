@@ -32,14 +32,22 @@ final class LocationLink {
     static final int MAGIC = 0x434c4449;          // 'IDLC'
     static final int REQUEST = 41;                // Activity.requestPermissions' code
     private static final long INTERVAL_MS = 1000;
+    private static final String ASKED = "location-asked";  // the "panel" preferences' key
 
     private static LocationListener listener;
 
     private LocationLink() {}
 
-    /** Asks for the permission once, where it is not granted yet (the system then remembers a no). */
+    /**
+     * Asks for the permission once, at the first start where it is not granted: a no is
+     * remembered here, and the user can still grant it later in Android's settings (start
+     * checks the grant each time).
+     */
     static void ask(Activity a) {
         if (granted(a)) return;
+        android.content.SharedPreferences prefs = a.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        if (prefs.getBoolean(ASKED, false)) return;
+        prefs.edit().putBoolean(ASKED, true).apply();
         a.requestPermissions(new String[] {Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST);
     }
@@ -83,7 +91,10 @@ final class LocationLink {
                 lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
                 any = true;
                 Location known = lm.getLastKnownLocation(p);
-                if (known != null && (best == null || known.getTime() > best.getTime())) best = known;
+                // The newest by when each was made (the clock the record carries, not the
+                // wall clock, which may have been set since).
+                if (known != null && (best == null || known.getElapsedRealtimeNanos() > best.getElapsedRealtimeNanos()))
+                    best = known;
             }
             if (best != null) send(app, best);  // something at once, until the first fresh fix
         } catch (SecurityException | IllegalArgumentException e) {

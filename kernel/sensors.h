@@ -39,7 +39,8 @@ inline constexpr char kReaderEntitlement[] = "dev.idroid.location.read";
 // The shared state: made once, before the first fork.
 void init();
 
-// Records a fix from the battery link's thread. Invalid fixes are dropped.
+// Records a fix from the battery link's thread. Invalid fixes are dropped, and so is one
+// made before the fix kept already.
 void report_location(const Report& r);
 
 // The last fix, its count and its age (since Android made it, never negative); false

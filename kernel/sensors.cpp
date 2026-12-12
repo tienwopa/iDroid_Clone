@@ -43,6 +43,9 @@ void report_location(const Report& r) {
   {
     shm::Hold hold(g_shared->lock);
     first = g_shared->fix_generation.load(std::memory_order_relaxed) == 0;
+    // Providers (GPS and the network's, before the fused one) may deliver out of the order
+    // they made their fixes in: an older one never moves the phone back to where it was.
+    if (!first && at < g_shared->fix_at_ns) return;
     g_shared->fix = f;
     g_shared->fix_at_ns = at;
     g_shared->fix_generation.fetch_add(1, std::memory_order_release);
