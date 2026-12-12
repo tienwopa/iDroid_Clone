@@ -93,7 +93,7 @@ inline void init() {
   if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur >= 20) {
     g_info.can_restore_nice = true;
     int m = 20 - static_cast<int>(rl.rlim_cur > 40 ? 40 : rl.rlim_cur);
-    g_info.min_nice = m < -8 ? -8 : m;
+    g_info.min_nice = m;
   }
   CPU_ZERO(&g_info.all_mask);
   CPU_ZERO(&g_info.p_mask);
@@ -282,9 +282,12 @@ inline void set_thread_baseline(const cpu_set_t& base, int base_nice = 0) {
 
 inline void apply_effective_to(int tid, int8_t eff_tier, const cpu_set_t& base, int base_nice = 0) {
   const Info& t = info();
-  if (t.can_restore_nice) {
-    int nv = eff_tier == 1 ? base_nice : nice_for_tier(eff_tier);
+  // Apply tier nice deltas relative to the thread's inherited baseline (default tier = 0
+  // delta), and only touch nice when RLIMIT_NICE permits restoring base_nice.
+  if (t.can_restore_nice && base_nice >= t.min_nice) {
+    int nv = base_nice + nice_for_tier(eff_tier);
     if (nv < t.min_nice) nv = t.min_nice;
+    if (nv > 19) nv = 19;
     setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nv);
   }
   const cpu_set_t* want = &t.all_mask;
