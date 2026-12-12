@@ -62,6 +62,26 @@ var codePatches = []codePatch{
 	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
 	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	// CA::OGL::Context::push_surface asserts (ogl-context.cpp:1309) on a surface missing from
+	// the context's lists; the software context's IOSurface wrapper never adds its surface
+	// (the Metal one does), which ends backboardd at the app-to-home zoom. The not-found
+	// branch adds it instead (mov x0, x21; mov x1, x20; bl Context::add_surface; b found).
+	// Harmless where Metal runs: only a surface that used to assert goes this way.
+	{0x18434F8C4, []uint32{0xD0336888, 0xF946A508, 0xB100051F, 0x54000B01},
+		[]uint32{0xAA1503E0, 0xAA1403E1, 0x9402997F, branch(0x18434F8D0, 0x18434F8FC)}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:] asserts "Software renderer
+	// is unsupported" without a Metal device (SBRendererService: black wallpaper; widget
+	// renderers). Its failing branch returns [[NUSoftwareRenderer alloc] initWithOptions:]
+	// instead (a NURenderer over a software_renderer CIContext): adrp/ldr the class from the
+	// superref at 0x1E16A4FF0, bl objc_alloc, mov x2, x19, bl initWithOptions:, b to the
+	// Metal branch's tail.
+	{0x1BFA6F470, []uint32{0x94067A7D, 0x941AA233, 0xAA0003F3, 0x52800201, 0x941A8758, 0x90000E36},
+		[]uint32{0xB010E1A8, 0xF947F900, 0x941A8FDA, 0xAA1303E2, 0x94173010, branch(0x1BFA6F484, 0x1BFA6F44C)}},
+	// CoreImage: -[CIContext initWithOptions:] without a Metal device falls back to the GL
+	// context (nil on iOS 27): make it the CPU one (CI::SWContext) instead, and drop the nil
+	// exit for "GLES 3 but no Metal".
+	{0x1A59AD2A8, []uint32{0x949AE3AE}, []uint32{0x949AE3BA}}, // bl internalSWContextWithOptions:
+	{0x1A59AD100, []uint32{0x36001520}, []uint32{0xD503201F}}, // tbz -> nop
 }
 
 var le = binary.LittleEndian
