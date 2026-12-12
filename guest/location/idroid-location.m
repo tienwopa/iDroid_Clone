@@ -16,14 +16,17 @@
 // who switches them off in Settings later is not overruled.
 //
 // It asks ikernel once a second and does nothing until there is a fix (the Android
-// permission refused, or iDroid not yet in front). A fix stays simulated while no newer one
-// comes. Coordinates go to no log.
+// permission refused, or iDroid not yet in front). The first it simulates must be recent
+// (kMaxFirstAgeMs): Android's last known fix, or one the app kept from before this boot, may
+// be from somewhere the phone has since left, and is not where it is now. A fix stays
+// simulated while no newer one comes. Coordinates go to no log.
 #import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -42,6 +45,7 @@
 @end
 
 static const char kEnabledMark[] = "/private/var/db/idroid-location-enabled";
+static const int64_t kMaxFirstAgeMs = 2 * 60 * 1000;
 
 // kernel/bsd_sysctl.cpp's net.idroid.location.
 struct __attribute__((packed)) Fix {
@@ -98,12 +102,18 @@ int main(void) {
       return 0;
     }
     CLSimulationManager* simulation = [manager_class new];
-    uint32_t sent = 0;
+    uint32_t sent = 0, stale = 0;
     BOOL said_waiting = NO;
     for (;;) {
       @autoreleasepool {
         struct Value v;
-        if (read_fix(&v) && v.generation != sent) {
+        errno = 0;
+        const BOOL have = read_fix(&v);
+        if (have && !sent && v.age_ms > kMaxFirstAgeMs) {
+          if (v.generation != stale)
+            NSLog(@"idroid-location: the host's fix is %lld s old: waiting for a newer one", (long long)(v.age_ms / 1000));
+          stale = v.generation;
+        } else if (have && v.generation != sent) {
           if (!sent) {
             enable_once();
             [simulation stopLocationSimulation];
@@ -114,8 +124,9 @@ int main(void) {
           [simulation flush];
           [simulation startLocationSimulation];
           sent = v.generation;
-        } else if (!sent && !said_waiting && errno == ENOENT) {
-          NSLog(@"idroid-location: no fix from the host yet");
+        } else if (!have && !sent && !said_waiting) {
+          if (errno == ENOENT) NSLog(@"idroid-location: no fix from the host yet");
+          else NSLog(@"idroid-location: cannot read the host's fix: %s", strerror(errno));
           said_waiting = YES;
         }
       }

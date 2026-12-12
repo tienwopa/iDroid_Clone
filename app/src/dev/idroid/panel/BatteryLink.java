@@ -53,7 +53,7 @@ final class BatteryLink {
         instance.begin();
     }
 
-    /** A record of another type (40 bytes, its magic first, little-endian) for ikernel. */
+    /** A record of another type (its magic first, little-endian; kernel/hostlink.h) for ikernel. */
     static void post(Context c, byte[] record) {
         BatteryLink link;
         synchronized (BatteryLink.class) {
@@ -172,9 +172,15 @@ final class BatteryLink {
                         return;
                     }
                 }
-                // The battery's first where it is among them (the map's order).
-                for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet())
-                    if (fresh.contains(e.getKey())) reports.write(e.getValue(), 0, e.getValue().length);
+                // The battery's first where it is among them (the map's order). Where the
+                // phone is goes to an iOS only (iPhone, iPad): never to a watch or a Mac this
+                // process connects to later, whose systems have no use for it.
+                boolean ios = Device.current(app).ios();
+                for (java.util.Map.Entry<Integer, byte[]> e : last.entrySet()) {
+                    if (!fresh.contains(e.getKey())) continue;
+                    if (e.getKey() == LocationLink.MAGIC && !ios) continue;
+                    reports.write(e.getValue(), 0, e.getValue().length);
+                }
                 fresh.clear();
                 s = socket;
             }

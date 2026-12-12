@@ -200,6 +200,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
+  fused (or GPS and network) provider's fixes go over the battery link, each with the time
+  Android made it. `ikernel` keeps the latest in the shared arena and serves it as
+  `net.idroid.location` only to a program signed with `dev.idroid.location.read`:
+  `idroid-location` (`guest/location`), which hands it to `locationd` as its simulated
+  location (CoreLocation's `CLSimulationManager`) and switches Location Services on once per
+  root. Apps then ask `locationd`, which answers as the user allowed each of them.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.

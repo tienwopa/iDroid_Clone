@@ -366,8 +366,6 @@ void* listen_main(void*) {
 }
 
 // ---- the battery (and location reports on the same link) ----
-static_assert(sizeof(sensors::Fix) == sizeof(battery::Report),
-              "every record on the battery link is 40 bytes");
 
 constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
 constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
@@ -410,27 +408,34 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
+      // Each record is its magic, then a body whose size the magic gives.
+      static_assert(sizeof(sensors::Report) >= sizeof(battery::Report));
+      uint8_t record[4 + sizeof(sensors::Report)];
+      size_t have = 0, need = 4;
       while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
+        ssize_t r = recv(fd, record + have, need - have, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
+        if (have < need) continue;
         uint32_t magic;
         memcpy(&magic, record, 4);
+        if (need == 4) {
+          if (magic == kBatteryMagic) need += sizeof(battery::Report);
+          else if (magic == kLocationMagic) need += sizeof(sensors::Report);
+          else break;
+          continue;
+        }
+        have = 0;
+        need = 4;
         if (magic == kBatteryMagic) {
           battery::Report reading;
           memcpy(&reading, record + 4, sizeof reading);
           if (valid_battery_report(reading)) battery::report(reading);
-        } else if (magic == kLocationMagic) {
-          sensors::Fix f;
-          memcpy(&f, record + 4, sizeof f);
-          sensors::report_location(f);
         } else {
-          break;
+          sensors::Report report;
+          memcpy(&report, record + 4, sizeof report);
+          sensors::report_location(report);
         }
       }
     }

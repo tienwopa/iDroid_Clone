@@ -29,7 +29,7 @@ import java.nio.ByteOrder;
  */
 final class LocationLink {
     private static final String TAG = "iDroid";
-    private static final int MAGIC = 0x434c4449;  // 'IDLC'
+    static final int MAGIC = 0x434c4449;          // 'IDLC'
     static final int REQUEST = 41;                // Activity.requestPermissions' code
     private static final long INTERVAL_MS = 1000;
 
@@ -101,7 +101,7 @@ final class LocationLink {
 
     private static void send(Context app, Location loc) {
         if (loc == null) return;
-        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(MAGIC);
         b.putDouble(loc.getLatitude());
         b.putDouble(loc.getLongitude());
@@ -110,6 +110,9 @@ final class LocationLink {
         b.putFloat(Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy() ? loc.getVerticalAccuracyMeters() : -1f);
         b.putFloat(loc.hasSpeed() ? loc.getSpeed() : -1f);
         b.putFloat(loc.hasBearing() ? loc.getBearing() : -1f);
+        // When the fix was made (CLOCK_BOOTTIME, ikernel's clock too): a last known fix, or
+        // one replayed to a system booted later, keeps its true age.
+        b.putLong(loc.getElapsedRealtimeNanos());
         BatteryLink.post(app, b.array());
     }
 }

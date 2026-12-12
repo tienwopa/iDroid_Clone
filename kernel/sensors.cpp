@@ -17,21 +17,25 @@ struct Shared {
   shm::Lock lock;
   std::atomic<uint32_t> fix_generation{0};
   Fix fix{};
-  int64_t fix_at_ms = 0;  // CLOCK_MONOTONIC (shared across every guest process)
+  int64_t fix_at_ns = 0;  // CLOCK_BOOTTIME, when Android made the fix
 };
 Shared* g_shared = nullptr;
 
-int64_t now_ms() {
+int64_t boottime_ns() {
   timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
 }
 
 }  // namespace
 
 void init() { g_shared = new (shm::alloc(sizeof(Shared))) Shared(); }
 
-void report_location(const Fix& f) {
+void report_location(const Report& r) {
+  const Fix& f = r.fix;
+  const int64_t now = boottime_ns();
+  // A fix from the future (no such clock) counts as made now.
+  const int64_t at = r.boottime_ns > 0 && r.boottime_ns <= now ? r.boottime_ns : now;
   if (!g_shared || !std::isfinite(f.latitude) || !std::isfinite(f.longitude) || f.latitude < -90 ||
       f.latitude > 90 || f.longitude < -180 || f.longitude > 180 || !(f.horizontal_accuracy > 0))
     return;
@@ -40,7 +44,7 @@ void report_location(const Fix& f) {
     shm::Hold hold(g_shared->lock);
     first = g_shared->fix_generation.load(std::memory_order_relaxed) == 0;
     g_shared->fix = f;
-    g_shared->fix_at_ms = now_ms();
+    g_shared->fix_at_ns = at;
     g_shared->fix_generation.fetch_add(1, std::memory_order_release);
   }
   // Never log coordinates; only note when the first fix arrives.
@@ -54,7 +58,8 @@ bool location(Fix* out, uint32_t* generation, int64_t* age_ms) {
   if (g == 0) return false;
   *out = g_shared->fix;
   *generation = g;
-  *age_ms = now_ms() - g_shared->fix_at_ms;
+  const int64_t age = boottime_ns() - g_shared->fix_at_ns;
+  *age_ms = age > 0 ? age / 1000000 : 0;
   return true;
 }
 

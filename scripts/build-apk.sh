@@ -135,10 +135,11 @@ else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
-# The location daemon is built here where it has not been (CI's workflow names the others; this
-# keeps its caches, which hash the workflow, as they are): it needs the iOS SDK.
-if [ ! -f build/guest-location/idroid-location ] && command -v xcrun >/dev/null 2>&1; then
-  scripts/build-location.sh || echo "build-apk.sh: the location daemon did not build"
+# The location daemon is built here, where the iOS SDK is (CI's workflow names the others;
+# this keeps its caches, which hash the workflow, as they are). A build that fails fails the
+# APK's: an old binary, or one without its entitlements, would be packaged otherwise.
+if xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+  scripts/build-location.sh
 fi
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns build/guest-location/idroid-location; do
