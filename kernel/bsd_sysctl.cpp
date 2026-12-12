@@ -19,6 +19,7 @@
 #include "trap.h"
 #include "vm.h"
 
+namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
@@ -83,7 +84,10 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
+    // bluetoothd looks here whether to start its chip. There is none, and answered 0 it gives up
+    // ("chip boot failure"), exits, and launchd starts it again, for as long as the system runs, with
+    // securityd, runningboardd and its clients busy each time. In a virtual machine it stays, idle.
+    {"kern.hv_vmm_present", {0}, [] { return i32(!loader::is_macos() && strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
