@@ -40,6 +40,15 @@ final class Kernel {
         return Device.current(c).home(c);
     }
 
+    /**
+     * The phone display a boot started now takes, as start() works it out: null for the
+     * standard one (or where ikernel.args gives its own --panel). Throws for an invalid
+     * --phone-display in ikernel.args.
+     */
+    static PhoneDisplay phoneDisplay(Context c) {
+        return Device.phoneDisplay(c).effective(lines(new File(home(c), "ikernel.args")));
+    }
+
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
