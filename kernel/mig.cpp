@@ -19,6 +19,7 @@
 #include "proc.h"
 #include "memobj.h"
 #include "iokit.h"
+#include "isa_compat.h"
 #include "signals.h"
 #include "gen/mig_names.inc"
 
@@ -586,6 +587,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = (target_task != ipc::current_task())
                    ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
                    : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+      if (!kr && (cur & 4) && target_task == ipc::current_task()) isa_compat::note_copy(src, addr, size);
       if (kr) {
         n = r.simple(kr);
       } else {

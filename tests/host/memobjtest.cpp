@@ -23,6 +23,7 @@
 #include <cstring>
 
 #include "../../kernel/ipc.h"
+#include "../../kernel/isa_compat.h"
 #include "../../kernel/log.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/path.h"
@@ -51,6 +52,11 @@ void logf(const char* fmt, ...) {
   abort();
 }
 
+namespace isa_compat {  // (memobj tells it what happens to the images' memory)
+void forget(uint64_t, uint64_t) {}
+void forget_all() {}
+void reset_after_fork() {}
+}  // namespace isa_compat
 namespace path {
 static char g_shm_dir[256];
 const char* shm_dir() { return g_shm_dir; }

@@ -9,12 +9,16 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
+#include "lock.h"
 #include "log.h"
+#include "plain_forms.h"
 #include "vm.h"
 
 namespace idroid::isa_compat {
@@ -110,6 +114,94 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
   v2 ^= 0xff;
   for (unsigned i = 0; i < 4; ++i) round();
   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
+}
+
+// ---- traps replaced by plain instructions ----
+//
+// Each instruction the processor lacks costs a signal and its return, some microseconds, every
+// time. The shared cache has its plain forms already (tools/fwprep/cache.go); the programs, their
+// frameworks and the GPU's Metal bundle have not, and nearly every function of theirs returns with
+// one. So the first trap in a page of such an image rewrites the page: only the pages that run are
+// copied, and only what the Mach-O header calls instructions is looked at. PACGA and FJCVTZS have no
+// plain form and go on being done in software.
+struct CodeRange {
+  uint64_t lo, hi;
+};
+constexpr int kMaxRanges = 2048;
+CodeRange g_ranges[kMaxRanges];
+std::atomic<int> g_nranges{0};  // changed with the lock held
+Lock g_ranges_lock;
+
+plain_forms::Lacks lacks() { return {g_address_pac, g_rcpc}; }
+
+bool in_ranges_locked(uint64_t pc) {
+  const int n = g_nranges.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i)
+    if (pc >= g_ranges[i].lo && pc < g_ranges[i].hi) return true;
+  return false;
+}
+
+void add_range_locked(uint64_t lo, uint64_t hi) {
+  const int n = g_nranges.load(std::memory_order_relaxed);
+  if (n && g_ranges[n - 1].hi <= lo && lo - g_ranges[n - 1].hi < 16) {
+    g_ranges[n - 1].hi = hi;  // (the sections of one image follow each other)
+  } else if (n < kMaxRanges) {
+    g_ranges[n] = {lo, hi};
+    g_nranges.store(n + 1, std::memory_order_release);
+  }
+}
+
+void forget_locked(uint64_t lo, uint64_t hi) {
+  int n = g_nranges.load(std::memory_order_relaxed);
+  for (int i = 0; i < n;) {
+    CodeRange& r = g_ranges[i];
+    if (r.lo >= hi || r.hi <= lo) { ++i; continue; }
+    const CodeRange left{r.lo, lo}, right{hi, r.hi};
+    if (left.lo < left.hi) {
+      r = left;
+      if (right.lo < right.hi && n < kMaxRanges) g_ranges[n++] = right;
+      ++i;
+    } else if (right.lo < right.hi) {
+      r = right;
+      ++i;
+    } else {
+      r = g_ranges[--n];
+    }
+  }
+  g_nranges.store(n, std::memory_order_release);
+}
+
+// The trap at pc: true when its page has been rewritten and the instruction is to run again.
+bool rewrite_page(uint64_t pc) {
+  static uint32_t words[vm::kPage / 4];  // (under the lock)
+  if (!g_nranges.load(std::memory_order_acquire)) return false;
+  Hold hold(g_ranges_lock);
+  if (!in_ranges_locked(pc)) return false;
+  const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
+  // Runs of sections are written each for itself: what lies between them may not even be mapped.
+  bool done = false;
+  const int n = g_nranges.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i) {
+    const uint64_t lo = g_ranges[i].lo > page ? g_ranges[i].lo : page;
+    const uint64_t hi = (g_ranges[i].hi < page_end ? g_ranges[i].hi : page_end) & ~3ull;
+    if (lo >= hi) continue;
+    const size_t count = (hi - lo) / 4;
+    memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
+    bool changed = false;
+    for (size_t k = 0; k < count; ++k)
+      if (const uint32_t p = plain_forms::plain_form(words[k], lacks())) words[k] = p, changed = true;
+    if (!changed) continue;
+    if (!vm::write_code(lo, words, count * 4)) return false;
+    if (pc >= lo && pc < hi) done = true;
+  }
+  return done;
+}
+
+// The trap at pc was taken before another thread rewrote its page: the word is plain by now.
+bool rewritten_meanwhile(uint64_t pc) {
+  if (!g_nranges.load(std::memory_order_acquire)) return false;
+  Hold hold(g_ranges_lock);
+  return in_ranges_locked(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
 
 // The cache already contains unsigned addresses and ikernel disables guest
@@ -228,6 +320,38 @@ static uint64_t host_frequency() {
   return f;
 }
 
+void note_image(uint64_t header, uint64_t len) {
+  if (!g_address_pac && !g_rcpc) return;
+  Hold hold(g_ranges_lock);
+  forget_locked(header, header + len);
+  plain_forms::each_code_section(header, len, add_range_locked);
+}
+
+void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
+  if (!g_nranges.load(std::memory_order_acquire)) return;
+  Hold hold(g_ranges_lock);
+  forget_locked(dst, dst + len);
+  const int n = g_nranges.load(std::memory_order_relaxed);
+  for (int i = 0; i < n; ++i) {
+    const CodeRange r = g_ranges[i];
+    const uint64_t lo = r.lo > src ? r.lo : src, hi = r.hi < src + len ? r.hi : src + len;
+    if (lo < hi) add_range_locked(lo - src + dst, hi - src + dst);
+  }
+}
+
+void forget(uint64_t addr, uint64_t len) {
+  if (!g_nranges.load(std::memory_order_acquire)) return;
+  Hold hold(g_ranges_lock);
+  forget_locked(addr, addr + len);
+}
+
+void reset_after_fork() { new (&g_ranges_lock) Lock(); }  // (the lock may be another thread's, not here)
+
+void forget_all() {
+  reset_after_fork();
+  g_nranges.store(0, std::memory_order_relaxed);
+}
+
 bool emulate(ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
@@ -243,6 +367,7 @@ bool emulate(ucontext_t* uc) {
     return true;
   }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc) return false;
+  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_generic_pac && (insn & 0xffe0fc00u) == 0x9ac03000u) {
@@ -255,7 +380,8 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
-  return g_address_pac && address_pac(m, insn);
+  if (g_address_pac && address_pac(m, insn)) return true;
+  return rewritten_meanwhile(m.pc);
 }
 
 }  // namespace idroid::isa_compat

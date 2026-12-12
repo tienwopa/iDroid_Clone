@@ -2,6 +2,7 @@
 
 #include "loader.h"
 #include "identity.h"
+#include "isa_compat.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -821,6 +822,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            if (!(initprot & 2)) isa_compat::note_image(vmaddr, filesize);
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);

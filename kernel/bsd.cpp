@@ -39,6 +39,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
+#include "isa_compat.h"
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
@@ -347,7 +348,9 @@ Sys do_mmap(const uint64_t* a) {
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size > off) {
       uint64_t in_file = static_cast<uint64_t>(st.st_size - off);
-      loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
+      const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
+      loader::rewrite_tpidrro(addr, bytes);
+      if (!(prot & PROT_WRITE)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);
   }
