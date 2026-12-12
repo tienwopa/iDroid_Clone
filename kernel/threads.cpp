@@ -15,6 +15,7 @@
 #include <ctime>
 
 #include "darwin.h"
+#include "cpu_topo.h"
 #include "log.h"
 #include "signals.h"
 #include "vm.h"
@@ -40,6 +41,9 @@ struct Start {
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
   uint32_t sigmask = 0;       // creator's Darwin signal mask (0 for workqueue threads)
+  bool has_base_mask = false;
+  cpu_set_t base_mask{};
+  int base_nice = 0;
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -47,6 +51,13 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
+  if (s.has_base_mask) {
+    cpu_topo::set_thread_baseline(s.base_mask, s.base_nice);
+    // Regular pthreads inherit the creator's Linux affinity mask; apply the default
+    // startup QoS (honoring any active process-bg override) against the saved baseline
+    // so a pthread spawned from an E-core worker is not pinned to E-cores.
+    if (!s.worker) cpu_topo::apply_tier(1);
+  }
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
   th->thread_port = s.port;
@@ -94,6 +105,7 @@ struct Worker {
   Worker* next_idle = nullptr;
   uint64_t serving_wl = 0;
   bool constrained = false;  // counted in g_constrained while it runs its request
+  int8_t last_tier = -128;
 };
 
 Lock g_wq_lock;
@@ -246,6 +258,7 @@ void start_worker(const Request& rq) {
   auto* s = new Start{{}, w->port};
   s->kevent_flags = rq.upcall_flags;
   s->worker = w;
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask, &s->base_nice);
   w->constrained = constrained;
   w->req = rq;
   pthread_attr_t attr;
@@ -282,6 +295,9 @@ void park_until_request(Worker* w) {
       --g_npending;
       if (c) ++g_constrained;
       w->constrained = c;
+      // The guest may have changed this thread's own scheduling while running the last
+      // request; the next item's QoS must be applied afresh, not skipped as unchanged.
+      w->last_tier = -128;
       return;
     }
     w->wake.store(0);
@@ -289,10 +305,13 @@ void park_until_request(Worker* w) {
     g_idle = w;
   }
   while (w->wake.load(std::memory_order_acquire) == 0) futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  w->last_tier = -128;
 }
 
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   if (!flags) flags = w->req.upcall_flags;
+  uint32_t qos = (flags & 0x00004000) ? (flags & 0xfff) : ((flags & kFlagManager) ? 5 : 4);
+  cpu_topo::apply_qos(qos, &w->last_tier);
   return wq_regs(*w, flags, false, r);
 }
 
@@ -316,7 +335,10 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   GuestRegs r;
   if (workloop) {
     // Same workloop again if it still has work (its changes applied first).
-    if (wq_regs(*w, w->req.upcall_flags | kFlagWorkloop | kFlagKevent, true, &r, changes, nchanges)) {
+    uint32_t wl_flags = w->req.upcall_flags | kFlagWorkloop | kFlagKevent;
+    if (wq_regs(*w, wl_flags, true, &r, changes, nchanges)) {
+      uint32_t qos = (wl_flags & 0x00004000) ? (wl_flags & 0xfff) : 4;
+      cpu_topo::apply_qos(qos, &w->last_tier);
       restart(c, r);
       return;
     }
@@ -324,6 +346,11 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     while (true) {
       park_until_request(w);
       if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
+    }
+    {
+      uint32_t f = w->req.upcall_flags;
+      uint32_t qos = (f & 0x00004000) ? (f & 0xfff) : ((f & kFlagManager) ? 5 : 4);
+      cpu_topo::apply_qos(qos, &w->last_tier);
     }
     restart(c, r);
     return;
@@ -340,6 +367,11 @@ void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   while (true) {
     park_until_request(w);
     if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
+  }
+  {
+    uint32_t f = w->req.upcall_flags;
+    uint32_t qos = (f & 0x00004000) ? (f & 0xfff) : ((f & kFlagManager) ? 5 : 4);
+    cpu_topo::apply_qos(qos, &w->last_tier);
   }
   restart(c, r);
 }
@@ -387,6 +419,7 @@ void kevent_request(bool manager) {
 void spawn(const GuestRegs& r, uint32_t port) {
   auto* s = new Start{r, port};
   if (ThreadHost* cur = current_thread()) s->sigmask = cur->guest_sigmask;
+  s->has_base_mask = cpu_topo::capture_baseline(&s->base_mask, &s->base_nice);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
