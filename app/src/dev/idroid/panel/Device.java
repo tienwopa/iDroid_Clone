@@ -135,13 +135,27 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
-    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
-    static int[] macPanelGeometry(Context c) {
+    /** This Android screen's whole size in pixels, system bars and cutout included, in its present orientation. */
+    static android.util.DisplayMetrics screenMetrics(Context c) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
         android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
         if (disp != null) disp.getRealMetrics(dm);
         else dm = c.getResources().getDisplayMetrics();
+        return dm;
+    }
+
+    /** The iPhone's display for this boot: the chosen interface size and quality, as tall as this screen. */
+    static PhoneDisplay phoneDisplay(Context c) {
+        android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+        android.util.DisplayMetrics dm = screenMetrics(c);
+        return new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390), prefs.getInt(PhoneDisplay.SCALE, 3),
+                dm.widthPixels, dm.heightPixels);
+    }
+
+    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    static int[] macPanelGeometry(Context c) {
+        android.util.DisplayMetrics dm = screenMetrics(c);
         int w = Math.max(dm.widthPixels, dm.heightPixels);
         int h = Math.min(dm.widthPixels, dm.heightPixels);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }

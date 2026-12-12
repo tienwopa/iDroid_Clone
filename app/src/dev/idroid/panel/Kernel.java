@@ -40,6 +40,15 @@ final class Kernel {
         return Device.current(c).home(c);
     }
 
+    /**
+     * The phone display a boot started now takes, as start() works it out: null for the
+     * standard one (or where ikernel.args gives its own --panel). Throws for an invalid
+     * --phone-display in ikernel.args.
+     */
+    static PhoneDisplay phoneDisplay(Context c) {
+        return Device.phoneDisplay(c).effective(lines(new File(home(c), "ikernel.args")));
+    }
+
     /** Is the firmware's root file system in place (scripts/demo.sh puts it there)? */
     static boolean hasFirmware(Context c) {
         return new File(home(c), "root/sbin/launchd").exists();
@@ -78,10 +87,8 @@ final class Kernel {
         Device device = Device.current(c);
         PhoneDisplay display = null;
         if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             try {
-                display = new PhoneDisplay(prefs.getInt(PhoneDisplay.WIDTH, 390),
-                        prefs.getInt(PhoneDisplay.SCALE, 3)).effective(extra);
+                display = Device.phoneDisplay(c).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }

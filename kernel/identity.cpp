@@ -69,21 +69,29 @@ unsigned display_scale() { return g_scale; }
 
 bool configure_display(const char* spec) {
   if (!phone()) return false;
-  // Accept only the phone layouts offered by the app. No changes to the stored identity.
-  for (unsigned points : {320u, 346u, 390u, 460u, 520u}) {
-    for (unsigned scale : {2u, 3u}) {
-      unsigned w = points * scale, h = 2 * ((points * 422 + 195) / 390) * scale;
-      char mode[32];
-      snprintf(mode, sizeof mode, "%ux%u@%u", w, h, scale);
-      if (strcmp(spec, mode)) continue;
-      g_id.panel_width = w;
-      g_id.panel_height = h;
-      g_id.panel_ppi = (460 * w + 585) / 1170;
-      g_scale = scale;
-      return true;
-    }
-  }
-  return false;
+  // Accept only the phone layouts offered by the app (PhoneDisplay.java): an offered width in
+  // points at 2x or 3x, and a height in points, even, from the iPhone's own shape (390 x 844)
+  // to 12:5, so that the app can follow a taller Android screen's shape edge to edge. No
+  // changes to the stored identity.
+  // Only as the app writes it (PhoneDisplay.parse): no signs, spaces or leading zeros, which
+  // sscanf alone would let through.
+  unsigned w = 0, h = 0, scale = 0;
+  if (sscanf(spec, "%5ux%5u@%1u", &w, &h, &scale) != 3) return false;
+  char canonical[32];
+  snprintf(canonical, sizeof canonical, "%ux%u@%u", w, h, scale);
+  if (strcmp(spec, canonical)) return false;
+  if ((scale != 2 && scale != 3) || w % scale || h % scale) return false;
+  const unsigned points = w / scale, height = h / scale;
+  bool offered = false;
+  for (unsigned p : {320u, 346u, 390u, 460u, 520u}) offered |= p == points;
+  if (!offered || height % 2) return false;
+  const unsigned stock = 2 * ((points * 422 + 195) / 390), tallest = points * 6 / 5 * 2;
+  if (height < stock || height > tallest) return false;
+  g_id.panel_width = w;
+  g_id.panel_height = h;
+  g_id.panel_ppi = (460 * w + 585) / 1170;
+  g_scale = scale;
+  return true;
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
