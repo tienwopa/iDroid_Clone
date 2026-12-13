@@ -49,6 +49,13 @@
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <!-- The files iOS has, from Android (TransferActivity), reached from the settings. -->
+        <activity
+            android:name=".TransferActivity"
+            android:exported="false"
+            android:label="@string/transfer_title"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"

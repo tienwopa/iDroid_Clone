@@ -146,6 +146,46 @@
     <string name="local_hint">Select the original iPhone 14 IPSW from local storage. Small Apple key requests may still be needed.</string>
 
 
+    <!-- The files between Android and iOS (IosFiles, TransferActivity):
+         iOS's root is the app's files/root, so a copy is a write to it. -->
+    <string name="transfer_title">Transfer</string>
+    <string name="transfer_detail">Browse iOS\'s files, send files into iOS, and copy them to Downloads/iDroid</string>
+    <string name="transfer_send">Send here</string>
+    <string name="transfer_receive">Copy all to Android</string>
+    <string name="transfer_sent">Sent %1$d file(s) to iOS</string>
+    <string name="transfer_received">Copied %1$d file(s) to Android\'s Downloads/iDroid</string>
+    <string name="transfer_nothing_new">Nothing new to copy</string>
+    <string name="transfer_failed">Could not copy: %1$s</string>
+    <string name="transfer_no_picker">No file picker available.</string>
+    <string name="transfer_no_target">The folder it was started in is gone; nothing was copied</string>
+    <string name="transfer_root_title">iPhone</string>
+    <string name="transfer_root_summary">The whole of iOS, at the paths iOS itself uses</string>
+    <string name="transfer_media">My iPhone</string>
+    <string name="transfer_no_files_app">My iPhone is not there yet: open the Files app once, then try again.</string>
+    <string name="transfer_app_folder">this app\'s own folder</string>
+    <string name="transfer_empty">Nothing here yet</string>
+    <string name="transfer_folder">Folder</string>
+    <string name="transfer_open">Open</string>
+    <string name="transfer_copy_android">Copy to Android</string>
+    <string name="transfer_delete">Delete</string>
+    <string name="transfer_delete_confirm">Delete “%1$s” for good? A folder is deleted with what it holds, and iOS\'s Recently Deleted cannot bring it back.</string>
+    <string name="transfer_delete_failed">Could not delete %1$s</string>
+    <string name="transfer_home">The whole iPhone</string>
+    <string name="transfer_search">Search here</string>
+    <string name="transfer_search_hint">Part of a name</string>
+    <string name="transfer_search_note">Search “%1$s” in %2$s</string>
+    <string name="transfer_no_match">Nothing here has that name</string>
+    <string name="transfer_go_path">Go to a path</string>
+    <string name="transfer_go_path_hint">/private/var/mobile/Media</string>
+    <string name="transfer_no_such_path">There is no %1$s</string>
+    <string name="transfer_exit">Close this screen</string>
+    <string name="transfer_at_top">This is the top; “Close this screen” leaves</string>
+    <string name="transfer_pick_folder">Send a folder from Android</string>
+    <string name="transfer_searching">Searching…</string>
+    <string name="transfer_search_cut">(the search stopped at its limit)</string>
+    <string name="transfer_show_hidden">Show hidden files</string>
+    <string name="transfer_hide_hidden">Hide hidden files</string>
+
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
