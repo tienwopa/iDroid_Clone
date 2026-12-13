@@ -634,12 +634,15 @@ func jobCmd(args []string) error {
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
 	// so `fwprep job` refreshes macOS launchd pruning, shared-cache patches, and the
-	// LoginWindow password hint for older roots.
+	// login background and password hint for older roots.
 	if isMac(*root) {
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
 		if err := refreshMacCachePatches(*root); err != nil {
+			return err
+		}
+		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}
 		return refreshMacLoginHint(*root)

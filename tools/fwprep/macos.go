@@ -1287,6 +1287,30 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+// SecurityAgent prefers DefaultDesktop.heic over DefaultBackground.jpg. Decoding
+// the stock aerial can block in VideoToolbox XPC while ImageIO holds a lock
+// needed for the first login frame. Keep both images and set aside only the
+// stock selector when the firmware also supplies the matching JPEG.
+func preferMacLoginJPEG(root string) error {
+	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	heic := filepath.Join(dir, "DefaultDesktop.heic")
+	if target, _ := os.Readlink(heic); target != aerial+".heic" {
+		return nil
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "DefaultBackground.jpg")); target != aerial+".jpg" {
+		return nil
+	}
+	if st, err := os.Lstat(filepath.Join(root, aerial+".jpg")); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil
+	}
+	backup := heic + ".idroid-original"
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(heic, backup)
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1536,6 +1560,10 @@ func prepareMacOSData(root string) error {
 	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
 	// which ikernel's single-plane framebuffer presenter rejects.
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+
+	if err := preferMacLoginJPEG(root); err != nil {
 		return err
 	}
 

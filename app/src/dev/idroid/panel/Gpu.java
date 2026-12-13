@@ -106,11 +106,12 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            List<Boolean> order = drivers(c, home);
             log.delete();
-            boolean watch = Device.current(c) == Device.WATCH;
+            boolean watch = device == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, home)) {
+            for (boolean turnip : order) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -203,19 +204,27 @@ final class Gpu {
 
     /**
      * The drivers to try, in order: false for the device's own, true for Turnip. Turnip only
-     * where the package carries it; first where the last host that took a device had it, with
+     * where the package carries it; first if it worked last or macOS lost the system GPU early, with
      * this package and this system (`home`'s record, stamped: an update of either can change
      * which driver takes the device, the device's own first again then; none given: the device's
      * own first).
      */
     private static List<Boolean> drivers(Context c, File home) {
         boolean carried = carriesTurnip(c);
-        boolean last = carried && home != null
-                && Kernel.lines(new File(home, DRIVER)).equals(java.util.Arrays.asList("turnip", stamp(c)));
+        boolean preferTurnip = carried && home != null && preferTurnip(home, stamp(c), Device.current(c));
         List<Boolean> order = new ArrayList<>();
-        order.add(last);
-        if (carried) order.add(!last);
+        order.add(preferTurnip);
+        if (carried) order.add(!preferTurnip);
         return order;
+    }
+
+    static boolean preferTurnip(File home, String stamp, Device device) {
+        List<String> record = Kernel.lines(new File(home, DRIVER));
+        if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
+        // The probe only creates a device. It can still be lost drawing the first
+        // login frame. Check the previous boot's first 64 KiB before clearing it.
+        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
+                && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
     static boolean carriesTurnip(Context c) {

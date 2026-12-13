@@ -14,6 +14,45 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestPreferMacLoginJPEG(t *testing.T) {
+	root := t.TempDir()
+	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	jpeg := filepath.Join(root, aerial+".jpg")
+	for _, d := range []string{dir, filepath.Dir(jpeg)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heic := filepath.Join(dir, "DefaultDesktop.heic")
+	if err := os.Symlink(aerial+".heic", heic); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(aerial+".jpg", filepath.Join(dir, "DefaultBackground.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := preferMacLoginJPEG(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(heic); err != nil {
+		t.Fatal("lost selector without JPEG fallback", err)
+	}
+	if err := os.WriteFile(jpeg, []byte("jpeg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := preferMacLoginJPEG(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Lstat(heic); !os.IsNotExist(err) {
+		t.Fatal("HEIC still selected", err)
+	}
+	if target, err := os.Readlink(heic + ".idroid-original"); err != nil || target != aerial+".heic" {
+		t.Fatalf("original link = %q, %v", target, err)
+	}
+}
+
 func TestEnsureOwnJobs(t *testing.T) {
 	root := t.TempDir()
 	xpc := filepath.Join(root, "System/Library/xpc")
