@@ -255,6 +255,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-camera-ultrawide-stream")) return open_camera(lflags, 6);
   if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
