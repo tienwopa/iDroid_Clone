@@ -1500,6 +1500,8 @@ struct {
   float start_x, start_y, last_x[2], last_y[2];
   uint64_t last_tap_ns;
 } g_trackpad{};
+uint32_t g_pointer_buttons = 0;
+int g_pointer_source = -1;
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1746,8 +1748,8 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float turn) {
-  if (!(turn > -4096.f && turn < 4096.f)) return;
+void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+  if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
@@ -1757,7 +1759,8 @@ void wheel_from_host(HidService& d, float turn) {
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
-  q.e.y = static_cast<int32_t>(turn * 65536.f);
+  q.e.x = static_cast<int32_t>(dx * 65536.f);
+  q.e.y = static_cast<int32_t>(dy * 65536.f);
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -1946,20 +1949,21 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
-void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns) {
+void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask, uint64_t time_ns,
+                       bool absolute = false) {
   struct {
     HidEventHeader h;
     HidPointerEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
-  q.h.options = 0;  // relative
+  q.h.options = absolute ? kHidOptAbsolute : 0;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 17;  // kIOHIDEventTypePointer
-  q.e.options = 0;
-  q.e.x = dx;
-  q.e.y = dy;
+  q.e.options = absolute ? kHidOptAbsolute : 0;
+  q.e.x = absolute ? (dx < 0.0 ? 0.0 : dx > 1.0 ? 1.0 : dx) : dx;
+  q.e.y = absolute ? (dy < 0.0 ? 0.0 : dy > 1.0 ? 1.0 : dy) : dy;
   q.e.z = 0.0;
   q.e.button_mask = button_mask;
   hid_enqueue(d, &q, sizeof q);
@@ -1991,6 +1995,10 @@ void input_from_host(const hostlink::Input& in) {
         if ((g_trackpad.down[0] || g_trackpad.down[1]) && g_trackpad.source == in.source) {
           if (g_trackpad.dragging) pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
           g_trackpad.down[0] = g_trackpad.down[1] = g_trackpad.dragging = false;
+        }
+        if (g_pointer_buttons && g_pointer_source == in.source) {
+          pointer_from_host(*p, 0.0, 0.0, 0, in.time_ns);
+          g_pointer_buttons = 0;
         }
         return;
       }
@@ -2080,10 +2088,16 @@ void input_from_host(const hostlink::Input& in) {
                         : nullptr;
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
     if (d) enqueue_key(*d, page, usage, in.b != 0);
+  } else if (in.kind == hostlink::Input::kPointer) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer)) {
+      g_pointer_buttons = in.a;
+      g_pointer_source = in.source;
+      pointer_from_host(*p, in.x, in.y, in.a, in.time_ns, (in.b & 1) != 0);
+    }
   } else if (in.kind == hostlink::Input::kWheel) {
-    HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (!d) d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
-    if (d) wheel_from_host(*d, in.y);
+    HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+    if (d) wheel_from_host(*d, in.y, in.x);
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;

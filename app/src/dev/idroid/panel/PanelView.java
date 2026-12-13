@@ -21,7 +21,9 @@ import android.provider.Settings;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -177,6 +179,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
+    private boolean mouseHasLast;
+    private float mouseLastX, mouseLastY;
+    private int mouseButtons;
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -206,6 +211,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
         if (mac) {
+            setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
         } else {
@@ -446,6 +452,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
             link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f]);
             pointerOfFinger[f] = -1;
+        }
+        mouseHasLast = false;
+        if (mouseButtons != 0) {
+            mouseButtons = 0;
+            link.pointer(now, 0, 0, 0f, 0f);
         }
         if (waking) {
             waking = false;
@@ -892,7 +903,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (wasUp) downSince = now;
         }
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
-        if (!isConnected) java.util.Arrays.fill(pointerOfFinger, -1);
+        if (!isConnected) {
+            java.util.Arrays.fill(pointerOfFinger, -1);
+            mouseHasLast = false;
+            mouseButtons = 0;
+        }
         draw();
         post(this::keepMoving);
         refreshControls();
@@ -1106,8 +1121,92 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return edge;
     }
 
+    static boolean isMouseEvent(MotionEvent e) {
+        if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return true;
+        return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
+    }
+
+    private static int mouseButtonMask(MotionEvent e) {
+        int s = e.getButtonState();
+        int mask = 0;
+        if ((s & MotionEvent.BUTTON_PRIMARY) != 0) mask |= 1;
+        if ((s & MotionEvent.BUTTON_SECONDARY) != 0) mask |= 2;
+        if ((s & MotionEvent.BUTTON_TERTIARY) != 0) mask |= 4;
+        return mask;
+    }
+
+    /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
+    boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
+        if (!mac || link == null || !isMouseEvent(e)) return false;
+        int action = e.getActionMasked();
+        synchronized (lock) {
+            if (splashStart != 0) {
+                if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
+                    splashFade = SystemClock.uptimeMillis();
+                    post(this::keepMoving);
+                }
+                return true;
+            }
+        }
+        if (action == MotionEvent.ACTION_SCROLL) {
+            float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            if (vy != 0f || hx != 0f) link.wheel(vy * 3.0f, -hx * 3.0f);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            mouseHasLast = false;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            mouseHasLast = false;
+            if (mouseButtons != 0) {
+                mouseButtons = 0;
+                link.pointer(timeOf(e), 0, 0, 0f, 0f);
+            }
+            return true;
+        }
+        float x = e.getX(), y = e.getY();
+        int buttons = mouseButtonMask(e);
+        float nx, ny;
+        synchronized (lock) {
+            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
+                nx = (x - screen.left) / screen.width();
+                ny = (y - screen.top) / screen.height();
+            } else if (viewW > 0 && viewH > 0) {
+                nx = x / viewW;
+                ny = y / viewH;
+            } else {
+                return true;
+            }
+        }
+        nx = Math.max(0f, Math.min(1f, nx));
+        ny = Math.max(0f, Math.min(1f, ny));
+        if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
+            mouseLastX = nx;
+            mouseLastY = ny;
+            mouseHasLast = true;
+            mouseButtons = buttons;
+            link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
+        }
+        return true;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_HOVER_ENTER
+                || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_HOVER_EXIT) {
+            if (handleMouseEvent(e, getWidth(), getHeight())) return true;
+        }
+        return super.onGenericMotionEvent(e);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
