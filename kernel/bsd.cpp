@@ -62,6 +62,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
 
@@ -623,6 +625,27 @@ Sys do_getdirentries64(const uint64_t* a) {
                                      a[3] ? &base : nullptr, &e);
   if (n < 0) return Sys::fail(e);
   if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
+  // What the read returned names files: their inodes are worth keeping, so that a call
+  // that comes back with one (openbyid_np) can find the file again.
+  char dir[path::kMax];
+  if (n > 0 && !fd_guest_path(static_cast<int>(a[0]), dir)) {
+    const uint8_t* p = gp<const uint8_t>(a[1]);
+    const int32_t fsid = volume_dev(static_cast<int>(a[0]));
+    for (int64_t i = 0; i < n;) {
+      uint64_t ino;
+      uint16_t reclen, namlen;
+      memcpy(&ino, p + i, 8);
+      memcpy(&reclen, p + i + 16, 2);
+      memcpy(&namlen, p + i + 18, 2);
+      if (!reclen) break;
+      if (namlen && namlen < path::kMax) {
+        char g[path::kMax];
+        int k = snprintf(g, sizeof g, "%s/%s", strcmp(dir, "/") ? dir : "", p + i + 21);
+        if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, ino, g);
+      }
+      i += reclen;
+    }
+  }
   return Sys::ok(static_cast<uint64_t>(n));
 }
 
@@ -2020,6 +2043,67 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       proc::on_exit(6);
       _exit(134);
     }
+    case B_openbyid_np: {
+      // openbyid_np(fsid_t *fsid, uint64_t *objid, int oflags) -> fd: open what the volume's
+      // (fsid, inode) names, with no path in the call at all. Foundation takes this after it
+      // has an inode and wants the file again - replacing one in place, and the Files app's zip
+      // of a folder, are written that way - so a call that fails here fails a rename that had
+      // nothing else wrong with it.
+      //
+      // XNU reads the two as the separate pointers the call declares, answers the descriptor as
+      // the call's own result, and leaves both inputs as the caller wrote them.
+      if (!vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8)) return Sys::fail(d::EFAULT_);
+      int32_t fsid;
+      uint64_t ino;
+      memcpy(&fsid, gp<uint8_t>(a[0]), 4);
+      memcpy(&ino, gp<uint8_t>(a[1]), 8);
+      int dflags = static_cast<int>(a[2]);
+      // O_EVTONLY opens a descriptor to be told of changes to; only its number is used
+      // afterwards (fstat, kevent, close), which a plain read-only descriptor answers.
+      dflags &= ~d::O_EVTONLY_;
+      char guest[path::kMax], host[path::kMax];
+      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
+          !find_inode_path(fsid, ino, guest, sizeof guest)) {
+        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+        return Sys::fail(d::ENOENT_);
+      }
+      if (int e = path::resolve(guest, true, host)) return Sys::fail(e);
+      // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
+      int lflags = d::open_flags_to_linux(dflags);
+      if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
+          d::is_macos_sealed_host_path(host)) {
+        return Sys::fail(d::EROFS_);
+      }
+      // The descriptor is the call's result, and it is answered only if it is the file that was
+      // named: the volume it is on and its number in it. A cached path that has since been
+      // replaced (the same name, another file) would otherwise hand back the wrong one.
+      //
+      // Nothing that changes the file is asked of open: a path that has been replaced names
+      // another file by now, and O_TRUNC or O_CREAT on it would empty or make that other file
+      // before the identity below could say it is the wrong one. O_CREAT has nothing to make
+      // here in any case - an object number is a file that already exists - so it is dropped
+      // and the truncation is the descriptor's own, once the descriptor is known to be right.
+      const int destructive = lflags & (O_TRUNC | O_APPEND);
+      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
+      if (fd < 0) return Sys::fail(d::err(errno));
+      // The number must be the file's, and the volume the one asked for - but only compared
+      // when the caller's number is one of the two here: a caller that took its fsid from an
+      // older call has a value that names no mount, and that is not an error in itself.
+      struct stat got;
+      const bool vol_known = mount_point(fsid) != nullptr;
+      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
+          (vol_known && volume_dev(host) != fsid)) {
+        close(fd);
+        return Sys::fail(d::ENOENT_);
+      }
+      if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
+        const int e2 = errno;
+        close(fd);
+        return Sys::fail(d::err(e2));
+      }
+      if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
+      return Sys::ok(static_cast<uint64_t>(fd));
+    }
     case B_fsgetpath:
     case B_fsgetpath_ext: {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
@@ -2035,6 +2119,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             static_cast<uint64_t>(st.st_ino) == a[3]) {
           known = cached;
         }
+      }
+      // A file the cache has not seen: the volume's own tree is walked for the inode, once,
+      // near the bottom of the volume (the containers an app works in are three levels down).
+      // Foundation asks for a path by inode before replacing a file in place, and the answer
+      // decides whether the replacement happens at all.
+      char walked[path::kMax];
+      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+        known = walked;
       }
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
