@@ -11,6 +11,15 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
+// A new stream socket: its read and write filters stay quiet until socket_ready (a connect,
+// connectx or listen through any descriptor for it) or socket_connecting. Argument
+// validation failures before connect leave it waiting. A child starts with none.
+void socket_waiting(int fd);
+void socket_duplicated(int from, int to);
+void socket_ready(int fd);
+// fd was closed or replaced behind the guest's back (posix_spawn file actions): another
+// file now, armed as any other.
+void socket_gone(int fd);
 void socket_connecting(int fd);
 // Before close or replacement: leave fd intact if moving an internal watch fails.
 int fd_closed(int fd);

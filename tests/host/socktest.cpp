@@ -54,6 +54,8 @@ namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 }  // namespace memobj
 namespace kevent {
+void socket_waiting(int) {}
+void socket_ready(int) {}
 void socket_connecting(int) {}
 void fd_replaced(int) {}
 }  // namespace kevent

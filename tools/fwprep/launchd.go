@@ -621,8 +621,11 @@ func jobCmd(args []string) error {
 		usage()
 	}
 	// macOS has its own offline launchd pruning (pruneMacLaunchd) and no iOS guest daemons,
-	// so `fwprep job` only refreshes shared-cache patches for roots prepared by an older build.
+	// so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
 	if isMac(*root) {
+		if err := refreshMacLaunchd(*root); err != nil {
+			return err
+		}
 		return refreshMacCachePatches(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware

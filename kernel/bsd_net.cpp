@@ -656,6 +656,7 @@ Sys open_socket(int domain, int type, int protocol) {
       return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
     if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
@@ -665,6 +666,7 @@ Sys open_socket(int domain, int type, int protocol) {
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
     if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
     return host(fd);
   }
   if (domain == 17) return open_route_socket(type);  // Darwin PF_ROUTE
@@ -740,6 +742,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
 Sys connect_socket(int fd, Address& dst) {
   Sys result = host(connect(fd, dst.ptr(), dst.len));
   if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
+  else kevent::socket_ready(fd);
   return result;
 }
 
@@ -1204,6 +1207,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_connectx: {
+      // Argument failures before dst.read leave the socket as it was: still waiting (kevent.h).
       struct Endpoints {
         uint32_t srcif;
         uint64_t src;
@@ -1311,7 +1315,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = socket_message(fd, a[1], message_flags(a[2]), recv);
       return true;
     }
-    case B_listen: *out = listen_socket(fd, static_cast<int>(a[1])); return true;
+    case B_listen:
+      *out = listen_socket(fd, static_cast<int>(a[1]));
+      if (!out->err) kevent::socket_ready(fd);
+      return true;
     case B_accept: case B_accept_nocancel: *out = accept_socket(fd, a[1], a[2]); return true;
     case B_shutdown: *out = host(shutdown(fd, a[1])); return true;
     case B_getsockopt: case B_setsockopt:

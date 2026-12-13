@@ -28,7 +28,7 @@ index c6833697d53003f7175db75425793a6f4955278f..78f08e2d7cc893c5d2845d48a9acda99
  	if (made.ownsAddress)
  		rgfxOwesEscapeNote(buffer, options, serializer);
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index e485c0c77937b7360d7e4e4c0a7124406451a80f..1815f96df2d9506dd851f33b3bba3850d36239a0 100644
+index 0b5a85838ca541b9e77b9b4c279f003c10398933..b4967405501308537f7d0e344fa283cf570dcea6 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
 @@ -284,11 +284,11 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
@@ -72,10 +72,10 @@ index 8c6599c65143f862c2c19823443c7ebee865a229..dcad0aae26592d43434337e9d995ffbb
  	// complete (RgfxInFlightBegin, RgfxInFlightEnd), counted where `_rgfxInFlightAt` points: at
  	// `_rgfxInFlight`, or at the count of the object whose memory it lies over (a view's texture,
 diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
-index 702d2a170f4377ad39a44da3df568a8bba062cfe..51e8964009699becb539efa03f6175c554c9bfdf 100644
+index b0b160bf4812227b19412cf631f9ed5df3987f86..ddb3fb1b5508b32f5a952e88e3393c527d3c1629 100644
 --- a/guest/bundle/src/RgfxTexture.mm
 +++ b/guest/bundle/src/RgfxTexture.mm
-@@ -1622,6 +1622,7 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+@@ -1623,6 +1623,7 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
  		// (RgfxEscapes).
  		if (RgfxIsResource(buffer)) {
  			RgfxResource *under = (RgfxResource *)buffer;
@@ -83,7 +83,7 @@ index 702d2a170f4377ad39a44da3df568a8bba062cfe..51e8964009699becb539efa03f6175c5
  			t->_rgfxInFlightAt = under->_rgfxInFlightAt;
  			t->_rgfxEscape = __atomic_load_n(&under->_rgfxEscape, __ATOMIC_RELAXED);
  		}
-@@ -2151,6 +2152,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+@@ -2152,6 +2153,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
  		view->_rgfxEscape = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED);
  		// A view of a texture over an IOSurface writes and reads the surface's texels.
  		view->_rgfxSurfaceRoot = _rgfxSurfaceRoot;

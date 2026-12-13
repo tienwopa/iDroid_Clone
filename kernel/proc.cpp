@@ -92,6 +92,7 @@ struct Proc {
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   char container[512];            // sandbox data container path, if containerized
+  char pending_container[512];    // issued to this pid, not inherited on fork or spawn
 };
 
 struct Table {
@@ -849,6 +850,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&fd, act + 4, 4);
       if (type == 2) { int nfd; memcpy(&nfd, act + 8, 4); if (nfd >= 0 && nfd < 1024) keep[nfd] = true; }
       else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
+      // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
+      // descriptor an action closes or replaces is no longer the socket it held back.
+      if (setexec && type == 1) kevent::socket_gone(fd);
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -859,14 +863,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (path::resolve(reinterpret_cast<const char*>(act + 14), !(oflag & d::O_NOFOLLOW_), hp) == 0) {
             int nfd = open(hp, d::open_flags_to_linux(oflag), mode);
             if (nfd >= 0 && nfd != fd) {
-              dup2(nfd, fd);
+              if (dup2(nfd, fd) >= 0 && setexec) kevent::socket_gone(fd);
               close(nfd);
             }
           }
           break;
         }
         case 1: close(fd); break;                                      // CLOSE
-        case 2: { int nfd; memcpy(&nfd, act + 8, 4); dup2(fd, nfd); break; }  // DUP2
+        case 2: {  // DUP2
+          int nfd;
+          memcpy(&nfd, act + 8, 4);
+          if (dup2(fd, nfd) >= 0 && setexec) kevent::socket_duplicated(fd, nfd);
+          break;
+        }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
         case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
@@ -875,7 +884,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) close(fd);
+      if (!keep[fd] && fd != kLogFd) {
+        if (setexec) kevent::socket_gone(fd);
+        close(fd);
+      }
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -1023,6 +1035,21 @@ void set_container(int32_t pid, const char* path) {
   if (!p) return;
   if (path && path[0]) snprintf(p->container, sizeof p->container, "%s", path);
   else p->container[0] = 0;
+}
+
+void issue_container(int32_t pid, const char* path) {
+  if (pid <= 0 || path[0] != '/' || strlen(path) >= sizeof(Proc::pending_container)) return;
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (p) snprintf(p->pending_container, sizeof p->pending_container, "%s", path);
+}
+
+void consume_container(const char* path) {
+  shm::Hold h(g->lock);
+  Proc& p = self();
+  if (!p.pending_container[0] || strcmp(path, p.pending_container)) return;
+  snprintf(p.container, sizeof p.container, "%s", p.pending_container);
+  p.pending_container[0] = 0;
 }
 
 bool container_of_pid(int32_t pid, char* out, size_t cap) {

@@ -744,3 +744,144 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		t.Fatalf("undecodable plist was modified: got %q, want %q", gotCorrupt, corrupt)
 	}
 }
+
+// TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
+// from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
+// (including daemon-side PowerUIAgent, airportd, replayd, and axassetsd), preserves the
+// desktop backdrop agent, stamps .launchd.pruned, and skips subsequent runs once current.
+func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/CoreServices",
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchAgents",
+		"Library/Application Support/iDroid",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sysVer, err := plist.Marshal(map[string]any{"ProductName": "macOS"}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), sysVer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Library/Application Support/iDroid/desktop-init.rb"), []byte("#!/usr/bin/ruby\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.WindowServer.plist": map[string]any{
+				"Label": "com.apple.WindowServer", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.airportd.plist": map[string]any{
+				"Label": "com.apple.airportd", "MachServices": map[string]any{"com.apple.airportd": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist": map[string]any{
+				"Label": "com.apple.PowerUIAgent", "MachServices": map[string]any{"com.apple.PowerUIAgent": true},
+			},
+			"/System/Library/LaunchAgents/com.apple.Finder.plist": map[string]any{
+				"Label": "com.apple.Finder", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchAgents/com.apple.replayd.plist": map[string]any{
+				"Label": "com.apple.replayd", "MachServices": map[string]any{"com.apple.replayd": true},
+			},
+			"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist": map[string]any{
+				"Label": "com.apple.accessibility.axassetsd", "MachServices": map[string]any{"com.apple.axassetsd": true},
+			},
+		},
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if err := writePlist(cachePath, origCache); err != nil {
+		t.Fatal(err)
+	}
+	for name, job := range map[string]map[string]any{
+		"com.apple.Finder.plist":                  {"Label": "com.apple.Finder", "RunAtLoad": true},
+		"com.apple.replayd.plist":                 {"Label": "com.apple.replayd"},
+		"com.apple.accessibility.axassetsd.plist": {"Label": "com.apple.accessibility.axassetsd"},
+	} {
+		b, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents", name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldMask := syscall.Umask(0o077)
+	err = jobCmd([]string{"-root", root})
+	syscall.Umask(oldMask)
+	if err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+
+	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	for _, rel := range []string{"System/Library/LaunchDaemons", "System/Library/LaunchAgents"} {
+		st, err := os.Stat(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("stat %s: %v", rel, err)
+		}
+		if st.Mode().Perm() != 0o755 {
+			t.Errorf("%s mode = %#o, want 0755", rel, st.Mode().Perm())
+		}
+	}
+
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds := doc["LaunchDaemons"].(map[string]any)
+	for _, removed := range []string{
+		"/System/Library/LaunchDaemons/com.apple.airportd.plist",
+		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
+		"/System/Library/LaunchAgents/com.apple.replayd.plist",
+		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
+	} {
+		if lds[removed] != nil {
+			t.Errorf("expected %s pruned from launchd.plist", removed)
+		}
+	}
+	if lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"] == nil {
+		t.Error("WindowServer was unexpectedly removed")
+	}
+	if lds["/System/Library/LaunchAgents/com.apple.Finder.plist"] == nil {
+		t.Error("Finder was unexpectedly removed")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")); err != nil {
+		t.Errorf("desktop backdrop agent missing after refresh: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.replayd.plist")); err == nil {
+		t.Error("replayd plist still present in LaunchAgents")
+	}
+
+	// Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
+	sentinel := []byte("sentinel-keep")
+	if err := os.Chmod(cachePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("second jobCmd: %v", err)
+	}
+	got, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(sentinel) {
+		t.Errorf("second jobCmd rewrote launchd.plist despite current stamp")
+	}
+}
