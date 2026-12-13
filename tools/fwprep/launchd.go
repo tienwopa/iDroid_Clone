@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v13\n"
+const launchdPruneVersion = "p1-2-v14\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -169,11 +169,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.adid",
 	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
 	"com.apple.bookassetd",
-	"com.apple.jetpackassetd",
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
@@ -293,6 +289,10 @@ var launchdDisabledLabels = []string{
 //	com.apple.generativeexperiencesd: Settings asks it for its providers and connects again
 //	without a pause where the service is missing: now and then Settings and launchd kept 1.7
 //	processors busy, also with Settings in the background.
+//	com.apple.amsaccountsd, com.apple.appstored, com.apple.itunesstored,
+//	com.apple.jetpackassetd: the App Store's. It looks up com.apple.xpc.amsaccountsd as it
+//	opens, and with these disabled the lookup fails ("No such process") and the store shows
+//	only that it cannot connect (issue #804). They start only when asked for.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -310,6 +310,10 @@ var launchdReenabledLabels = []string{
 	"com.apple.linkd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
+	"com.apple.amsaccountsd",
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.jetpackassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:

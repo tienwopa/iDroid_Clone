@@ -117,9 +117,9 @@ func TestDNSJob(t *testing.T) {
 
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
-// and v12 intelligentroutingd and generativeexperiencesd.
+// v12 intelligentroutingd and generativeexperiencesd, and v13 the App Store's daemons.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -557,6 +557,48 @@ func TestControlWidgetIntentDaemons(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disabled map[string]any
+	if _, err := plist.Unmarshal(raw, &disabled); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range labels {
+		if _, off := disabled[l]; off {
+			t.Errorf("%s still disabled on a root that had it so", l)
+		}
+	}
+}
+
+// The App Store's daemons are not disabled: their jobs stay in the cache with their Mach
+// services, started only when asked for, and an old root that has them disabled gets them back.
+func TestAppStoreDaemonsOnDemand(t *testing.T) {
+	labels := []string{"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored", "com.apple.jetpackassetd"}
+	jobs := map[string]any{}
+	old := map[string]any{}
+	for _, l := range labels {
+		jobs[l] = map[string]any{"Label": l, "MachServices": map[string]any{l: true}, "RunAtLoad": true}
+		old[l] = true
+	}
+	pruneLaunchdDoc(map[string]any{"LaunchDaemons": jobs})
+	for _, l := range labels {
+		want := map[string]any{"Label": l, "MachServices": map[string]any{l: true}}
+		if !reflect.DeepEqual(jobs[l], want) {
+			t.Errorf("%s job = %#v, want its Mach service only on demand", l, jobs[l])
+		}
+	}
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(db, "disabled.plist"), old); err != nil {
 		t.Fatal(err)
 	}
 	if err := disableDaemons(db, false); err != nil {
