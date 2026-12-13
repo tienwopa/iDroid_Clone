@@ -86,6 +86,56 @@ final class Gpu {
         }
     }
 
+    enum SurfaceRam {
+        DEFAULT(R.string.settings_gpu_ram_default, 0),
+        MB_512(R.string.settings_gpu_ram_512, 512),
+        MB_1024(R.string.settings_gpu_ram_1024, 1024),
+        MB_2048(R.string.settings_gpu_ram_2048, 2048);
+
+        private static final String PREF = "gpu_surface_ram";
+        final int label;
+        final int mib;
+
+        SurfaceRam(int label, int mib) {
+            this.label = label;
+            this.mib = mib;
+        }
+
+        static SurfaceRam current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, DEFAULT.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return DEFAULT; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    enum FrameHintMode {
+        DEFAULT(R.string.settings_frame_hint_default, false),
+        OFF(R.string.settings_frame_hint_off, true);
+
+        private static final String PREF = "gpu_frame_hint";
+        final int label;
+        final boolean disable;
+
+        FrameHintMode(int label, boolean disable) {
+            this.label = label;
+            this.disable = disable;
+        }
+
+        static FrameHintMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, DEFAULT.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return DEFAULT; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start (a package built without it, a file `no-gpu` beside
@@ -127,6 +177,9 @@ final class Gpu {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
+                SurfaceRam ram = SurfaceRam.current(c);
+                if (ram.mib > 0) Collections.addAll(cmd, "--surface-ram", String.valueOf(ram.mib));
+                if (FrameHintMode.current(c).disable) cmd.add("--no-frame-hint");
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by

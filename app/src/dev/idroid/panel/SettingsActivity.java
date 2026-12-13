@@ -221,11 +221,17 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
-        if (Gpu.carriesTurnip(this)) {
-            Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
-            LinearLayout gpu = group(null);
-            row(gpu, getString(R.string.settings_turnip_mode),
-                    getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+        if (Gpu.supportsHost()) {
+            LinearLayout gpu = group(getString(R.string.settings_perf_group));
+            Gpu.SurfaceRam ram = Gpu.SurfaceRam.current(this);
+            row(gpu, getString(R.string.settings_gpu_ram), getString(ram.label), v -> chooseSurfaceRam(ram));
+            Gpu.FrameHintMode hintMode = Gpu.FrameHintMode.current(this);
+            row(gpu, getString(R.string.settings_frame_hint), getString(hintMode.label), v -> chooseFrameHintMode(hintMode));
+            if (Gpu.carriesTurnip(this)) {
+                Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
+                row(gpu, getString(R.string.settings_turnip_mode),
+                        getString(R.string.settings_turnip_detail, getString(mode.label)), v -> chooseTurnipMode(mode));
+            }
             ui.footer(gpu, Device.current(this).words(getString(R.string.display_next_boot)));
         }
         if (Device.current(this) == Device.PHONE) {
@@ -258,6 +264,26 @@ public final class SettingsActivity extends Activity {
         String[] labels = new String[modes.length];
         for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
         ui.choose(getString(R.string.settings_turnip_mode), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
+    }
+
+    private void chooseSurfaceRam(Gpu.SurfaceRam current) {
+        Gpu.SurfaceRam[] modes = Gpu.SurfaceRam.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_gpu_ram), labels, current.ordinal(), which -> {
+            modes[which].save(this);
+            render();
+        });
+    }
+
+    private void chooseFrameHintMode(Gpu.FrameHintMode current) {
+        Gpu.FrameHintMode[] modes = Gpu.FrameHintMode.values();
+        String[] labels = new String[modes.length];
+        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
+        ui.choose(getString(R.string.settings_frame_hint), labels, current.ordinal(), which -> {
             modes[which].save(this);
             render();
         });

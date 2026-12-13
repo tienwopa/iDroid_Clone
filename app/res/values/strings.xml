@@ -168,6 +168,15 @@
     <string name="settings_turnip_ubwc_hint">UBWC On + Flag Hint</string>
     <string name="settings_turnip_ubwc">UBWC On</string>
     <string name="settings_turnip_sysmem">Sysmem Fallback</string>
+    <string name="settings_perf_group">Performance &amp; GPU</string>
+    <string name="settings_gpu_ram">GPU Surface RAM</string>
+    <string name="settings_gpu_ram_default">Default (1024 MiB)</string>
+    <string name="settings_gpu_ram_512">512 MiB (Low RAM)</string>
+    <string name="settings_gpu_ram_1024">1024 MiB (Standard)</string>
+    <string name="settings_gpu_ram_2048">2048 MiB (16 GB RAM)</string>
+    <string name="settings_frame_hint">ADPF Performance Hint</string>
+    <string name="settings_frame_hint_default">Default (Balanced)</string>
+    <string name="settings_frame_hint_off">Off (Cooler / Thermal Safe)</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
     <string name="settings_logs">Share logs</string>
