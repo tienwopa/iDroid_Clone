@@ -299,8 +299,8 @@ struct GpuPerf {
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 
   void init() {
-    // Detect P-cores (all clusters faster than the lowest-frequency efficiency cluster).
-    struct Pol { long max_khz; cpu_set_t mask; int count; };
+    // Detect P-cores (all clusters faster than a genuine LITTLE efficiency cluster).
+    struct Pol { long max_khz; long capacity; cpu_set_t mask; int count; };
     Pol pols[16]{};
     int npol = 0;
     long min_khz = 0, max_khz = 0;
@@ -323,6 +323,8 @@ struct GpuPerf {
         buf[n] = '\0';
         CPU_ZERO(&pols[npol].mask);
         pols[npol].max_khz = khz;
+        pols[npol].capacity = 0;
+        int first_cpu = -1;
         const char* p = buf;
         while (*p) {
           while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
@@ -334,10 +336,19 @@ struct GpuPerf {
           long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
           if (*p == '-' && end > p + 1) p = end;
           for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+            if (first_cpu < 0) first_cpu = static_cast<int>(c);
             if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
               CPU_SET(static_cast<int>(c), &pols[npol].mask);
               ++pols[npol].count;
             }
+          }
+        }
+        if (first_cpu >= 0) {
+          snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", first_cpu);
+          if (FILE* cf = fopen(path, "r")) {
+            long cap = 0;
+            if (fscanf(cf, "%ld", &cap) == 1 && cap > 0) pols[npol].capacity = cap;
+            fclose(cf);
           }
         }
         if (pols[npol].count > 0) {
@@ -351,7 +362,10 @@ struct GpuPerf {
     if (npol >= 2 && max_khz > min_khz + min_khz / 10) {
       CPU_ZERO(&p_mask);
       for (int i = 0; i < npol; ++i) {
-        if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+        // Only skip the lowest-frequency cluster when it is a true LITTLE efficiency cluster
+        // (cpu_capacity < 500 or unavailable). All-Big-Core SoCs like Dimensity 9300 (4x A720 +
+        // 4x X4) report capacity >= 500 on A720; keeping them avoids thermal throttling on X4.
+        if (pols[i].max_khz <= min_khz + min_khz / 20 && pols[i].capacity < 500) continue;
         for (int c = 0; c < CPU_SETSIZE; ++c) {
           if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
             CPU_SET(c, &p_mask);

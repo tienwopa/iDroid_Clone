@@ -105,12 +105,12 @@ class FrameHint {
     const int64_t now = seams_.now();
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
     if (!session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
+    const int64_t effective_target = (period_ns * 7) / 8;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
     if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs)
-      reported_ns = std::max(actual_ns, effective_target * 2);
+      reported_ns = std::max(actual_ns, (effective_target * 3) / 2);
     last_report_at_ = now;
     seams_.report(session_, reported_ns);
     note(now, actual_ns);
@@ -119,10 +119,11 @@ class FrameHint {
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
-  static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int64_t kIdleGapNs = 500000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
-  // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
-  static constexpr size_t kMaxSessionThreads = 32;
+  // Keep well under MediaTek powerhal_cpu_ctrl's 32-id (128-byte) buffer and avoid boosting
+  // background shader-compile workers, reducing thermal load on All-Big-Core SoCs (Dimensity 9300).
+  static constexpr size_t kMaxSessionThreads = 16;
 
   // What a test leaves out: the platform's own.
   void defaults() {

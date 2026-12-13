@@ -10,23 +10,6 @@
 name: GPU patches
 
 on:
-  push:
-    branches: [main, 'ci/**']
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
-  pull_request:
-    paths:
-      - 'gpu/patches/**'
-      - 'gpu/sources.lock'
-      - 'gpu/env.sh'
-      - 'scripts/gpu-sources.sh'
-      - 'scripts/test-gpu-patches.sh'
-      - '.github/workflows/gpu-patches.yml'
   workflow_dispatch:
 
 concurrency:

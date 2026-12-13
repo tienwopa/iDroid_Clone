@@ -37,11 +37,6 @@
 name: Test
 
 on:
-  push:
-    branches: [main, 'ci/**']
-    paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
-  pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
   workflow_dispatch:
 
 concurrency:

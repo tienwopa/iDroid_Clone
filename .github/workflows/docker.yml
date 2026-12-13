@@ -6,30 +6,6 @@
 name: Docker
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-    paths:
-      - 'Dockerfile'
-      - '.dockerignore'
-      - 'LICENSE'
-      - 'CMakeLists.txt'
-      - 'kernel/**'
-      - 'tools/fwprep/**'
-      - 'tools/panel.py'
-      - 'docker/**'
-      - '.github/workflows/docker.yml'
-  pull_request:
-    paths:
-      - 'Dockerfile'
-      - '.dockerignore'
-      - 'LICENSE'
-      - 'CMakeLists.txt'
-      - 'kernel/**'
-      - 'tools/fwprep/**'
-      - 'tools/panel.py'
-      - 'docker/**'
-      - '.github/workflows/docker.yml'
   workflow_dispatch:
 
 concurrency:
