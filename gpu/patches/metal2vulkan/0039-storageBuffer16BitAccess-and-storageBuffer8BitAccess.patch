@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Patch <patch@idroid.local>
+Date: Sun, 13 Dec 2026 14:44:28 +0700
+Subject: [PATCH] storageBuffer16BitAccess and storageBuffer8BitAccess leave
+ the floor
+
+Turnip on Adreno 620 (Snapdragon 765G / A6xx) does not expose VkPhysicalDeviceVulkan11Features.storageBuffer16BitAccess or VkPhysicalDeviceVulkan12Features.storageBuffer8BitAccess. metal2vulkan already lowers sub-word storage accesses through 32-bit words when Units::storage_on sees these features absent, so move both features from REQUIRED to optional NARROW_STORAGE_BUFFERS enabled when supported.
+---
+ crates/metal2vulkan-runtime/src/floor.rs | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..9a23912322ea39b03586fb2d5affa9b418b4fa9e 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -648,8 +648,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // out (plain arrays and scalars), which needs no feature.
+     feature!(core.shader_int16 => ShaderInt16),
+     feature!(vulkan12.shader_int8 => ShaderInt8),
+-    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+-    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
+     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+@@ -808,6 +806,15 @@ pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
+ pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] =
+     &[feature!(core.dual_src_blend => DualSrcBlend)];
+ 
++/// The features device creation enables where the device reports them, for 8- and 16-bit
++/// storage-buffer access (`storageBuffer8BitAccess`, `storageBuffer16BitAccess`). On a device
++/// without them (such as Mesa Turnip on Adreno 620 / A6xx), `Units::storage_on` omits the narrow
++/// storage views and the translator lowers sub-word storage accesses through 32-bit words.
++pub(crate) const NARROW_STORAGE_BUFFERS: &[Feature] = &[
++    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
++    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
++];
++
+ /// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
+ /// device reads attachments and reports it, and not otherwise; a device that reads attachments
+ /// without it reads through a copy of the image.
+@@ -1021,6 +1028,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
+     OPTIONAL,
+     LOGIC_OPS,
+     DUAL_SOURCE_BLENDS,
++    NARROW_STORAGE_BUFFERS,
+     ATTACHMENT_READS,
+     RASTER_ORDER,
+     STEP_RATES,
+@@ -1694,6 +1702,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+         .chain(LOGIC_OPS)
+         .chain(DUAL_SOURCE_BLENDS)
++        .chain(NARROW_STORAGE_BUFFERS)
+         .chain(STEP_RATES)
+         .chain(MIN_LOD_CLAMPS)
+         .chain(FILL_MODES)
