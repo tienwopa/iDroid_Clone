@@ -1989,7 +1989,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // The descriptor is the call's result, and it is answered only if it is the file that was
       // named: the volume it is on and its number in it. A cached path that has since been
       // replaced (the same name, another file) would otherwise hand back the wrong one.
-      int fd = open(host, lflags | O_CLOEXEC, 0);
+      //
+      // Nothing that changes the file is asked of open: a path that has been replaced names
+      // another file by now, and O_TRUNC or O_CREAT on it would empty or make that other file
+      // before the identity below could say it is the wrong one. O_CREAT has nothing to make
+      // here in any case - an object number is a file that already exists - so it is dropped
+      // and the truncation is the descriptor's own, once the descriptor is known to be right.
+      const int destructive = lflags & (O_TRUNC | O_APPEND);
+      int fd = open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0);
       if (fd < 0) return Sys::fail(d::err(errno));
       // The number must be the file's, and the volume the one asked for - but only compared
       // when the caller's number is one of the two here: a caller that took its fsid from an
@@ -2001,6 +2008,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         close(fd);
         return Sys::fail(d::ENOENT_);
       }
+      if ((destructive & O_TRUNC) && ftruncate(fd, 0) != 0) {
+        const int e2 = errno;
+        close(fd);
+        return Sys::fail(d::err(e2));
+      }
+      if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
       return Sys::ok(static_cast<uint64_t>(fd));
     }
     case B_fsgetpath:

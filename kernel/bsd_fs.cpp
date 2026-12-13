@@ -795,11 +795,14 @@ const char* mount_point(int32_t fsid);
 namespace {
 bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, uint64_t ino,
                    char* out, size_t cap, int depth, int* budget) {
-  if (depth > 8 || --*budget <= 0) return false;
+  if (depth > 8 || *budget <= 0) return false;
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
   while (dirent* de = readdir(d)) {
+    // The budget is what the walk may look at, and a folder is looked into for each of its
+    // entries: taken once per folder it was counting folders, and a wide one went past it.
+    if (--*budget <= 0) break;
     if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
     char h[path::kMax], g[path::kMax];
     if (snprintf(h, sizeof h, "%s/%s", host_dir, de->d_name) >= static_cast<int>(sizeof h) ||
