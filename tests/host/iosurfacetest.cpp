@@ -305,34 +305,66 @@ int main() {
   }
   gpu::g_rows = 64;
 
-  // Lossless-compression formats are served as their linear equivalents, at the sizes
-  // their creators asked for in #949 and #1045.
+  // Lossless-compression formats arrive from the guest with 16x16 compressed-tile plane
+  // geometry and a compressed size estimate; they are served as their linear equivalents
+  // with linear strides/element sizes (#949, #1045).
   {
     iosurface::Props p{};
     p.width = 1088;
     p.height = 1984;
     p.pixel_format = 0x26424741;  // '&BGA'
+    p.plane_count = 1;
+    p.planes[0] = {1088, 1984, 0, 0, 0x85cf40, 1024, 16, 16};
     p.alloc_size = 0x85cf40;
-    check(iosurface::layout(p) && p.pixel_format == 0x42475241 && p.bytes_per_element == 4,
-          "&BGA is served as BGRA");
+    check(iosurface::layout(p) && p.pixel_format == 0x42475241 && p.plane_count == 0 &&
+              p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
+              p.bytes_per_row == 1088 * 4,
+          "&BGA strips 16x16 tile geometry and serves linear BGRA");
   }
   {
     iosurface::Props p{};
     p.width = 576;
     p.height = 2048;
     p.pixel_format = 0x26526841;  // '&RhA'
+    p.plane_count = 1;
+    p.planes[0] = {576, 2048, 0, 0, 0x910040, 2048, 16, 16};
     p.alloc_size = 0x910040;
-    check(iosurface::layout(p) && p.pixel_format == 0x52476841 && p.bytes_per_element == 8,
-          "&RhA is served as RGhA");
+    check(iosurface::layout(p) && p.pixel_format == 0x52476841 && p.plane_count == 0 &&
+              p.bytes_per_element == 8 && p.element_width == 1 && p.element_height == 1 &&
+              p.bytes_per_row == 576 * 8,
+          "&RhA strips 16x16 tile geometry and serves linear RGhA");
   }
   {
     iosurface::Props p{};
-    p.width = 1488;
-    p.height = 2266;
+    p.width = 1536;
+    p.height = 1536;
     p.pixel_format = 0x26773372;  // '&w3r'
-    p.alloc_size = 0xd25d28;
-    check(iosurface::layout(p) && p.pixel_format == 0x77333072 && p.bytes_per_element == 4,
-          "&w3r is served as w30r");
+    p.plane_count = 1;
+    p.planes[0] = {1536, 1536, 0, 98304, 9584640, 1024, 16, 16};
+    p.alloc_size = 9584640;
+    check(iosurface::layout(p) && p.pixel_format == 0x77333072 && p.plane_count == 0 &&
+              p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
+              p.bytes_per_row == 1536 * 4,
+          "&w3r strips 16x16 tile geometry (98304 -> 6144 bpr) and serves linear w30r");
+  }
+  {
+    // '&b38' as WebKit's GPU process asks for it on device: two planes in
+    // compressed 16x16 tiles (1024/256 bytes per element), the whole alloc the
+    // compressed estimate.
+    iosurface::Props p{};
+    p.width = 1170;
+    p.height = 2097;
+    p.pixel_format = 0x26623338;  // '&b38'
+    p.plane_count = 2;
+    p.planes[0] = {1170, 2097, 0, 0, 10264576, 1024, 16, 16};
+    p.planes[1] = {1170, 2097, 10264576, 0, 2762752, 256, 16, 16};
+    p.alloc_size = 0xc6e608;
+    check(iosurface::layout(p) && p.pixel_format == 0x62336138 && p.plane_count == 2 &&
+              p.planes[0].bytes_per_element == 4 && p.planes[1].bytes_per_element == 1 &&
+              p.planes[0].element_width == 1 && p.planes[1].element_width == 1 &&
+              p.planes[0].bytes_per_row == 4736 && p.planes[1].bytes_per_row == 1216 &&
+              p.alloc_size == vm::round_up(4736ull * 2097 + 1216ull * 2097),
+          "&b38 strips 16x16 tile geometry and serves linear two-plane b3a8");
   }
 
   if (failures) {

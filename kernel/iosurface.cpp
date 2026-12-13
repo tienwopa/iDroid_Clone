@@ -311,14 +311,59 @@ bool layout_at(Props& p, uint64_t row_align) {
   // Apple's lossless-compression formats (the '&' ones) are served as their linear
   // equivalents: nothing here compresses or decompresses, so a surface asked for in a
   // compressed format is backed linearly and reported as the linear format — which every
-  // reader and writer (the guest's Metal, the GPU host) then agrees on. Only the three
-  // asked for today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r
-  // the AGX form of w30r); any other '&' format is refused at create, for a retry as
-  // linear to find (#949, #1045).
+  // reader and writer (the guest's Metal, the GPU host) then agrees on. All four
+  // compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
+  // (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
+  // compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
+  // linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
+  // (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
+  // today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
+  // form of w30r, &b38 the two-plane form of b3a8); any other '&' format is refused at
+  // create, for a retry as linear to find (#949, #1045).
+  auto clear_compressed_single = [&](uint32_t linear_fmt, uint16_t bpe) {
+    if (p.plane_count) {
+      if (!p.width) p.width = p.planes[0].width;
+      if (!p.height) p.height = p.planes[0].height;
+    }
+    p.pixel_format = linear_fmt;
+    p.plane_count = 0;
+    p.bytes_per_row = 0;
+    p.alloc_size = 0;
+    p.bytes_per_element = bpe;
+    p.element_width = 1;
+    p.element_height = 1;
+  };
   switch (p.pixel_format) {
-    case 0x26424741: p.pixel_format = 0x42475241; break;  // &BGA -> BGRA
-    case 0x26526841: p.pixel_format = 0x52476841; break;  // &RhA -> RGhA
-    case 0x26773372: p.pixel_format = 0x77333072; break;  // &w3r -> w30r
+    case 0x26424741: clear_compressed_single(0x42475241, 4); break;  // &BGA -> BGRA
+    case 0x26526841: clear_compressed_single(0x52476841, 8); break;  // &RhA -> RGhA
+    case 0x26773372: clear_compressed_single(0x77333072, 4); break;  // &w3r -> w30r
+    case 0x26623338: {  // &b38 -> b3a8 (10-bit color plane + 8-bit alpha plane)
+      p.pixel_format = 0x62336138;
+      p.alloc_size = 0;
+      p.bytes_per_row = 0;
+      p.bytes_per_element = 0;
+      p.element_width = 1;
+      p.element_height = 1;
+      if (!p.plane_count) {
+        p.plane_count = 2;
+        p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
+        p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
+      } else {
+        for (uint32_t i = 0; i < p.plane_count && i < 4; ++i) {
+          Plane& pl = p.planes[i];
+          if (!pl.width) pl.width = p.width;
+          if (!pl.height) pl.height = p.height;
+          pl.offset = 0;
+          pl.bytes_per_row = 0;
+          pl.size = 0;
+          pl.element_width = 1;
+          pl.element_height = 1;
+        }
+        p.planes[0].bytes_per_element = 4;
+        if (p.plane_count > 1) p.planes[1].bytes_per_element = 1;
+      }
+      break;
+    }
     default: break;
   }
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
@@ -365,7 +410,7 @@ bool layout_at(Props& p, uint64_t row_align) {
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
         case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
         case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
-        case 0x42475241: case 0x52474241: p.bytes_per_element = 4; break;  // BGRA RGBA
+        case 0x42475241: case 0x52474241: case 0x77333072: p.bytes_per_element = 4; break;  // BGRA RGBA w30r
         default: p.bytes_per_element = 4; bytes_known = false;
       }
     }
