@@ -25,6 +25,7 @@
 #include "../../kernel/iosurface.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/path.h"
+#include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -85,10 +86,17 @@ namespace iosurface {
 bool hold(uint32_t, Props*, void**) { return false; }
 void unhold(uint32_t) {}
 void cpu_reads(uint32_t) {}
+void cpu_writes(uint32_t) {}
 int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
+
+namespace scaler {
+int32_t method(uint32_t, const std::string&) { return 0; }
+bool knows(const iosurface::Props&) { return false; }
+void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
+}  // namespace scaler
 
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
