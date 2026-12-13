@@ -241,6 +241,9 @@ public final class SettingsActivity extends Activity {
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
+        ui.switchRow(g, getString(R.string.settings_performance),
+                getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
+                (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);

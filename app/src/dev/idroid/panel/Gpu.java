@@ -58,7 +58,7 @@ final class Gpu {
     static final String TURNIP = "libvulkan_freedreno.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had, "turnip" or "system". */
-    private static final String DRIVER = "gpu-driver";
+    static final String DRIVER = "gpu-driver";
 
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
