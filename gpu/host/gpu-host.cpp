@@ -466,7 +466,7 @@ struct Client {
   uint64_t wakes = 0;
   std::condition_variable wakes_changed;  // guarded by Host::lock_: wakes, closed, or calls == 0
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
-  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0;
   // The delivery of completions, as the record's own times say: from the GPU ending a command
   // buffer to this process reading its completion record. 1 ms buckets to 255, the rest in the
   // last one: the distribution says whether the wait is the GPU or the delivery.
@@ -2554,21 +2554,28 @@ class Host {
 
   // -v: once a second while a client's command buffers complete, how many did and how long
   // the GPU ran for them (as the device says: its clock's start and end of each).
+  //
+  // The window is the host's clock, as it is for the delivery above. The device's start and end
+  // say how long a buffer ran, not when this process read its completion, and the two can be far
+  // apart: an old submit reaped late, or the service thread catching up after a stall, hands over
+  // a start from well before. Latched from such a start the window is already past a second at its
+  // first sample, so the line fires at once on a handful of buffers and reports that buffer's age
+  // as the span it covers - "4 command buffers in 8079.96 s" for about a second of observing them.
   void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
     if (!start_ns || end_ns < start_ns) return;
-    if (!c.gpu_first_ns) c.gpu_first_ns = start_ns;
+    const uint64_t now = record_now_ns();
     ++c.gpu_buffers;
     c.gpu_ns += end_ns - start_ns;
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
-    if (end_ns > c.gpu_last_ns) c.gpu_last_ns = end_ns;
-    if (c.gpu_last_ns - c.gpu_first_ns < 1000000000ull) return;
+    if (!c.gpu_first_ns) c.gpu_first_ns = now;
+    if (now - c.gpu_first_ns < 1000000000ull) return;
     VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
             "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
-            c.name.c_str(), (unsigned long long)c.gpu_buffers, (c.gpu_last_ns - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
+            c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
             c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
             (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
             (unsigned long long)c.computes, (unsigned long long)c.dispatches);
-    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = c.gpu_last_ns = 0;
+    c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = 0;
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
 
