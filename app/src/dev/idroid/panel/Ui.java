@@ -33,7 +33,7 @@ import java.util.Locale;
  */
 final class Ui {
     final Activity a;
-    final int bg, card, line, textPrimary, textSecondary, accent, ok, warn, error;
+    final int bg, card, line, textPrimary, textSecondary, accent, ok, info, warn, error;
     /** The card's corner, and how tall a row stands. */
     private final int radius, rowHeight;
 
@@ -46,6 +46,7 @@ final class Ui {
         textSecondary = a.getColor(R.color.text_secondary);
         accent = a.getColor(R.color.accent);
         ok = a.getColor(R.color.ok);
+        info = a.getColor(R.color.info);
         warn = a.getColor(R.color.warn);
         error = a.getColor(R.color.error);
         radius = dp(12);
@@ -194,7 +195,7 @@ final class Ui {
     void check(LinearLayout body, CharSequence label, String finding, int color) {
         LinearLayout row = new LinearLayout(a);
         TextView mark = new TextView(a);
-        mark.setText(color == ok ? "✓" : color == error ? "✕" : "!");
+        mark.setText(color == ok ? "✓" : color == error ? "✕" : color == info ? "i" : "!");
         mark.setTextColor(color);
         mark.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         mark.setTypeface(Typeface.DEFAULT_BOLD);

@@ -40,7 +40,7 @@ public final class SetupActivity extends Activity {
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, FIRST_BOOT }
 
     private Ui ui;
-    private int WHITE, GREY, GREEN, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
+    private int WHITE, GREY, GREEN, BLUE, AMBER, RED, CARD;  // the palette (Ui), under the names the code reads
 
     private Step step = Step.WELCOME;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -68,6 +68,7 @@ public final class SetupActivity extends Activity {
         WHITE = ui.textPrimary;
         GREY = ui.textSecondary;
         GREEN = ui.ok;
+        BLUE = ui.info;
         AMBER = ui.warn;
         RED = ui.error;
         CARD = ui.card;
@@ -356,10 +357,14 @@ public final class SetupActivity extends Activity {
             }
             return;
         }
-        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
+        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok
+                : gpu == Gpu.Probe.EXPERIMENTAL ? R.string.gpu_experimental
+                : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
                 : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
-        if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
+        int color = gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN
+                : gpu == Gpu.Probe.EXPERIMENTAL ? BLUE : AMBER;
+        item(R.string.gpu_title, getString(what), color);
+        if (gpu == Gpu.Probe.NO_HOST || gpu == Gpu.Probe.REFUSED) {
             String detail = Gpu.probeDetail(this, gpu);
             text(body, detail, 14, GREY);
             Button copy = button(body, getString(R.string.gpu_copy), null);
