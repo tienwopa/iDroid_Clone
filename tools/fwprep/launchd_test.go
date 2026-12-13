@@ -1291,7 +1291,37 @@ func TestRefreshMacDefaultWallpaper(t *testing.T) {
 		return prov, urlStr
 	}
 
-	t.Run("seeds fresh root and upgrades unmodified default once", func(t *testing.T) {
+	t.Run("seeds fresh root without existing Store directory or Index.plist", func(t *testing.T) {
+		root := mkRoot(t, true)
+		idx := filepath.Join(root, macWallpaperStoreRelPath)
+		storeDir := filepath.Dir(idx)
+		if _, err := os.Stat(storeDir); !os.IsNotExist(err) {
+			t.Fatalf("expected no Store directory before seeding (err=%v)", err)
+		}
+
+		oldMask := syscall.Umask(0o077)
+		err := refreshMacDefaultWallpaper(root)
+		syscall.Umask(oldMask)
+		if err != nil {
+			t.Fatalf("refreshMacDefaultWallpaper: %v", err)
+		}
+
+		prov, urlStr := readProviderAndURL(t, idx)
+		if prov != "com.apple.wallpaper.choice.image" || urlStr != macDefaultWallpaperURL {
+			t.Fatalf("got (%q, %q), want (%q, %q)", prov, urlStr, "com.apple.wallpaper.choice.image", macDefaultWallpaperURL)
+		}
+		if st, err := os.Stat(storeDir); err != nil || st.Mode().Perm() != 0o700 {
+			t.Errorf("Store dir mode = %#o (%v), want 0700", st.Mode().Perm(), err)
+		}
+		if st, err := os.Stat(idx); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("Index.plist mode = %#o (%v), want 0600", st.Mode().Perm(), err)
+		}
+		if b, err := os.ReadFile(filepath.Join(root, macWallpaperDefaultStamp)); err != nil || string(b) != macWallpaperDefaultVersion {
+			t.Errorf("stamp = %q (%v), want %q", b, err, macWallpaperDefaultVersion)
+		}
+	})
+
+	t.Run("upgrades unmodified default once and respects later opt-out", func(t *testing.T) {
 		root := mkRoot(t, true)
 		idx := writeChoice(t, root, "default")
 
@@ -1324,14 +1354,144 @@ func TestRefreshMacDefaultWallpaper(t *testing.T) {
 	t.Run("preserves custom user wallpaper", func(t *testing.T) {
 		root := mkRoot(t, true)
 		idx := writeChoice(t, root, "com.apple.wallpaper.choice.color")
+		before, err := os.ReadFile(idx)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := refreshMacDefaultWallpaper(root); err != nil {
 			t.Fatalf("refreshMacDefaultWallpaper: %v", err)
 		}
-		if prov, _ := readProviderAndURL(t, idx); prov != "com.apple.wallpaper.choice.color" {
-			t.Errorf("provider = %q, want custom preserved", prov)
+		after, err := os.ReadFile(idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(after, before) {
+			t.Errorf("custom wallpaper store was modified")
 		}
 		if b, err := os.ReadFile(filepath.Join(root, macWallpaperDefaultStamp)); err != nil || string(b) != macWallpaperDefaultVersion {
 			t.Errorf("stamp = %q (%v), want %q", b, err, macWallpaperDefaultVersion)
+		}
+	})
+
+	t.Run("preserves per-Space, per-display, unlinked, and unrecognized stores", func(t *testing.T) {
+		defaultLinked := func() map[string]any {
+			return map[string]any{
+				"Type": "linked",
+				"Linked": map[string]any{
+					"Content": map[string]any{
+						"Choices": []any{map[string]any{
+							"Provider":      "default",
+							"Files":         []any{},
+							"Configuration": []byte{},
+						}},
+					},
+				},
+			}
+		}
+		cases := []struct {
+			name string
+			doc  map[string]any
+		}{
+			{
+				name: "per-Space override",
+				doc: map[string]any{
+					"AllSpacesAndDisplays": defaultLinked(),
+					"SystemDefault":        defaultLinked(),
+					"Spaces": map[string]any{
+						"space-1": map[string]any{"Default": defaultLinked()},
+					},
+					"Displays": map[string]any{},
+				},
+			},
+			{
+				name: "per-display override",
+				doc: map[string]any{
+					"AllSpacesAndDisplays": defaultLinked(),
+					"SystemDefault":        defaultLinked(),
+					"Spaces":               map[string]any{},
+					"Displays": map[string]any{
+						"display-1": map[string]any{"Default": defaultLinked()},
+					},
+				},
+			},
+			{
+				name: "unlinked individual desktop and idle",
+				doc: map[string]any{
+					"AllSpacesAndDisplays": map[string]any{
+						"Type":    "individual",
+						"Desktop": map[string]any{"Content": map[string]any{"Choices": []any{map[string]any{"Provider": "com.apple.wallpaper.choice.color"}}}},
+						"Idle":    map[string]any{"Content": map[string]any{"Choices": []any{map[string]any{"Provider": "default"}}}},
+					},
+					"SystemDefault": defaultLinked(),
+					"Spaces":        map[string]any{},
+					"Displays":      map[string]any{},
+				},
+			},
+			{
+				name: "empty choices unrecognized layout",
+				doc: map[string]any{
+					"AllSpacesAndDisplays": map[string]any{
+						"Type": "linked",
+						"Linked": map[string]any{
+							"Content": map[string]any{
+								"Choices": []any{},
+							},
+						},
+					},
+					"Spaces":   map[string]any{},
+					"Displays": map[string]any{},
+				},
+			},
+			{
+				name: "empty store document",
+				doc:  map[string]any{},
+			},
+			{
+				name: "non-default SystemDefault",
+				doc: map[string]any{
+					"AllSpacesAndDisplays": defaultLinked(),
+					"SystemDefault": map[string]any{
+						"Type": "linked",
+						"Linked": map[string]any{
+							"Content": map[string]any{
+								"Choices": []any{map[string]any{"Provider": "com.apple.wallpaper.choice.color"}},
+							},
+						},
+					},
+					"Spaces":   map[string]any{},
+					"Displays": map[string]any{},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := mkRoot(t, true)
+				idx := filepath.Join(root, macWallpaperStoreRelPath)
+				if err := os.MkdirAll(filepath.Dir(idx), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := writePlist(idx, tc.doc); err != nil {
+					t.Fatal(err)
+				}
+				before, err := os.ReadFile(idx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := refreshMacDefaultWallpaper(root); err != nil {
+					t.Fatalf("refreshMacDefaultWallpaper: %v", err)
+				}
+				after, err := os.ReadFile(idx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(after, before) {
+					t.Errorf("%s: Index.plist was unexpectedly modified", tc.name)
+				}
+				if b, err := os.ReadFile(filepath.Join(root, macWallpaperDefaultStamp)); err != nil || string(b) != macWallpaperDefaultVersion {
+					t.Errorf("stamp = %q (%v), want %q", b, err, macWallpaperDefaultVersion)
+				}
+			})
 		}
 	})
 

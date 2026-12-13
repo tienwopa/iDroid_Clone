@@ -1220,27 +1220,65 @@ const (
 	macWallpaperDefaultVersion = "1\n"
 )
 
+func macWallpaperSectionIsLinkedDefault(v any) bool {
+	sec, ok := v.(map[string]any)
+	if !ok || sec == nil {
+		return false
+	}
+	if typ, _ := sec["Type"].(string); typ != "linked" {
+		return false
+	}
+	if _, has := sec["Desktop"]; has {
+		return false
+	}
+	if _, has := sec["Idle"]; has {
+		return false
+	}
+	linked, ok := sec["Linked"].(map[string]any)
+	if !ok || linked == nil {
+		return false
+	}
+	content, ok := linked["Content"].(map[string]any)
+	if !ok || content == nil {
+		return false
+	}
+	choices, ok := content["Choices"].([]any)
+	if !ok || len(choices) != 1 {
+		return false
+	}
+	first, ok := choices[0].(map[string]any)
+	if !ok || first == nil {
+		return false
+	}
+	prov, _ := first["Provider"].(string)
+	return prov == "default"
+}
+
 // macWallpaperStoreIsSystemDefault reports whether Index.plist still selects only
-// macOS's unmodified "default" provider (the 4K 10-bit HEVC Aerial video). Any
-// custom user selection (image, color, dynamic, aerials, etc.) returns false.
+// macOS's unmodified linked "default" provider (the 4K 10-bit HEVC Aerial video) with
+// no per-Space, per-display, unlinked, or unrecognized customization.
 func macWallpaperStoreIsSystemDefault(raw []byte) bool {
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return false
 	}
-	all, _ := doc["AllSpacesAndDisplays"].(map[string]any)
-	linked, _ := all["Linked"].(map[string]any)
-	content, _ := linked["Content"].(map[string]any)
-	choices, _ := content["Choices"].([]any)
-	if len(choices) == 0 {
-		return true
+	for _, key := range []string{"Spaces", "Displays"} {
+		if v, exists := doc[key]; exists {
+			m, ok := v.(map[string]any)
+			if !ok || len(m) != 0 {
+				return false
+			}
+		}
 	}
-	if len(choices) != 1 {
+	if !macWallpaperSectionIsLinkedDefault(doc["AllSpacesAndDisplays"]) {
 		return false
 	}
-	first, _ := choices[0].(map[string]any)
-	prov, _ := first["Provider"].(string)
-	return prov == "default"
+	if sysDef, exists := doc["SystemDefault"]; exists {
+		if !macWallpaperSectionIsLinkedDefault(sysDef) {
+			return false
+		}
+	}
+	return true
 }
 
 func marshalMacStaticWallpaperIndex() ([]byte, error) {
