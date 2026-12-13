@@ -126,6 +126,7 @@ jobs:
         run: |
           scripts/build-camera.sh
           scripts/build-audio.sh
+          scripts/build-gamepad.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
       - name: GPU library, Metal bundle, host

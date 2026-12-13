@@ -134,6 +134,11 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-gamepad/GamepadOutput.plugin/GamepadOutput ]; then
+  mkdir -p "$O/assets/gamepad"
+  cp -R build/guest-gamepad/GamepadOutput.plugin "$O/assets/gamepad/"
+  (cd "$O" && zip -q -r base.apk assets/gamepad)
+fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do

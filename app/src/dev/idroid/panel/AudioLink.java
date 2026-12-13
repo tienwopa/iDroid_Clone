@@ -2,7 +2,9 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 
@@ -26,6 +28,44 @@ final class AudioLink {
     private int port = PanelLink.PORT + 1;
     private volatile Socket socket;
     private Thread thread;
+    private AudioDeviceInfo headset;
+    private AudioTrack active;
+
+    // Both input and audio device callbacks can be first on plug or unplug.
+    // Hold the same lock when detaching a track, so callbacks never race release().
+    void devicesChanged(Context context) {
+        if (!running) return;
+        AudioDeviceInfo device = GamepadAudio.headset(context);
+        synchronized (this) {
+            if (!running) return;
+            headset = device;
+            if (active != null) route();
+        }
+    }
+
+    private void route() {
+        AudioDeviceInfo previous = active.getPreferredDevice();
+        if (previous != null) {
+            if (headset != null && previous.getId() == headset.getId()) return;
+            if (!prefer(null)) {
+                // A stale preference that cannot be cleared must not survive
+                // unplug. Reconnect with a fresh track, as for a failed write.
+                try { socket.close(); } catch (IOException ignored) { }
+                return;
+            }
+        }
+        // A disappearing or unsupported sink can reject the request. Leave the
+        // default in effect in that case. Never change Android's global route.
+        if (headset != null) prefer(headset);
+    }
+
+    private boolean prefer(AudioDeviceInfo device) {
+        try {
+            return active.setPreferredDevice(device);
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException | UnsupportedOperationException e) {
+            return false;
+        }
+    }
 
     synchronized void start(int port) {
         if (!running || started || port <= 0) return;
@@ -80,6 +120,11 @@ final class AudioLink {
                                 AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
+                synchronized (this) {
+                    if (!running) break;
+                    active = track;
+                    route();
+                }
                 track.play();
                 byte[] samples = new byte[tenth / 10];  // 10 ms
                 final int target = rate * 8 / 100;      // frames the track should have ahead: 80 ms
@@ -122,6 +167,7 @@ final class AudioLink {
             } finally {
                 synchronized (this) {
                     socket = null;
+                    active = null;
                 }
                 if (track != null) track.release();
             }

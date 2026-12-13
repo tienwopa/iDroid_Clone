@@ -68,6 +68,13 @@ bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
 
 namespace hostlink {
 int g_refresh_hz = 60;
+DeviceInfo boot_keyboards[kKeyboards], boot_mice[kMice], boot_gamepads[kGamepads];
+void keyboard_leds(unsigned, int, uint32_t) {}
+void gamepad_owner(unsigned, int, uint32_t) {}
+void gamepad_color(unsigned, uint32_t) {}
+void gamepad_motion(unsigned, bool) {}
+void gamepad_motor(unsigned, uint32_t) {}
+void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink) {}
 void power(bool) {}
@@ -91,6 +98,10 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace ipc {
+uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
+uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
+bool io_interest_alive(uint64_t) { abort(); }
+bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x4000) {
     if (data) *data = name - 0x4000;
@@ -231,8 +242,7 @@ int main() {
   }
   snprintf(file, sizeof file, "%s/registry.bin", dir);
 
-  // A registry of two entries: the root and one service with a number, a bool, a string
-  // and data property.
+  // A service with scalar properties, and an external mouse template.
   Val service = Val::dictOf({
       {"name", Val("chosen")},
       {"class", Val("TestService")},
@@ -248,6 +258,21 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val mouse = Val::dictOf({
+      {"name", Val("mouse")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(3)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(2)}, {"Product", Val("Mouse")}})},
+      {"children", Val::arrOf({})},
+  });
+  Val pad = Val::dictOf({
+      {"name", Val("gamepad")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(4)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(5)}, {"Product", Val("Game Controller")},
+                            {"GameControllerCategory", Val("mfi")}})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -255,7 +280,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service})},
+      {"children", Val::arrOf({service, mouse, pad})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -269,9 +294,37 @@ int main() {
 
   shm::init();
   iokit::init();
+  hostlink::boot_mice[1] = {123, 456, 1, "20aa1f43-243d-49c3-8861-2a8b370aed3a", "Composite Keyboard"};
+  hostlink::boot_gamepads[2] = {0x045e, 0x0b13, 1, "805160ff-b9e7-41c3-8c07-a756ad12a678", "Xbox Wireless Controller"};
+  iokit::init_input();
   path::set_root(root);
 
   std::string payload;
+  // Before a panel connects, only the boot mouse must match, with its own identity.
+  std::string filter;
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>2</integer></dict>");
+  expect("empty mouse slot", ask(2844, 2, filter, &payload), 0);
+  expect("absent mouse must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>Product</key><string>Composite Keyboard</string></dict>");
+  expect("boot mouse identity", ask(2844, 4, filter, &payload), 0);
+  expect("advertise boot mouse before panel", u32At(payload, 0), 1);
+  filter.clear();
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>5</integer></dict>");
+  expect("empty controller slot", ask(2844, 3, filter, &payload), 0);
+  expect("absent controller must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>IONameMatch</key><string>gamepad2</string>"
+                  "<key>GameControllerCategory</key><string>xbox</string>"
+                  "<key>Product</key><string>Xbox Wireless Controller</string></dict>");
+  mig::Request match{};
+  match.id = 2873;
+  match.data = reinterpret_cast<const uint8_t*>(filter.data());
+  match.data_size = filter.size();
+  mig::ReplySpec result;
+  expect("advertise correct controller profile before panel",
+         iokit::serve(mig::Kobj::kIoObject, match, result) && !result.ret && result.ports.size() == 1 && result.ports[0], 1);
+
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
   // is_io_registry_entry_get_property_bytes makes it; a missing property is
   // kIOReturnNoResources; a buffer too small is kIOReturnIPCError, with nothing copied.

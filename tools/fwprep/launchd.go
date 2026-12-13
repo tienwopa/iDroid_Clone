@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v14\n"
+const launchdPruneVersion = "p1-2-v15\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -182,7 +182,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.watchlistd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
-	"com.apple.gamepolicyd",
 	"com.apple.passd",
 	"com.apple.financed",
 	"com.apple.seserviced",
@@ -299,6 +298,8 @@ var launchdDisabledLabels = []string{
 //	without a pause where the service is missing: now and then Settings and launchd kept 1.7
 //	processors busy, also with Settings in the background.
 var launchdReenabledLabels = []string{
+	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
+	"com.apple.gamepolicyd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",

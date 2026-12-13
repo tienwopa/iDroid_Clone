@@ -94,6 +94,7 @@ struct Port {
   Kind kind;
   mig::Kobj kobj;
   uint64_t kobj_data;
+  uint64_t interest_wake;     // generation-tagged wake port for IOKit notifications
   uint32_t interest_service;  // retained provider port for kIoInterest
   bool interest_active;       // the registration reply has been received
   Msg* interest_pending;      // latest change waiting for that reply
@@ -655,9 +656,9 @@ void drop_send(uint32_t id) {
       // A shared event's port of the GPU's: its name goes with it.
       if (p.kobj == mig::Kobj::kIoConnect && p.alive && (p.kobj_data & gpu::kEventPortTag))
         gpu::event_port_gone(p.kobj_data & ~gpu::kEventPortTag);
-      if (p.kobj == mig::Kobj::kIoInterest && p.alive) {
+      if (p.interest_wake && p.alive) {
         destroy_msg(p.interest_pending);
-        const uint32_t wake = port_for_key(p.kobj_data);
+        const uint32_t wake = port_for_key(p.interest_wake);
         drop_io_callbacks(wake, port_key(id));
         drop_send(wake);
         drop_send(p.interest_service);
@@ -1174,7 +1175,7 @@ void activate_io_interest(uint64_t key) {
   notifier.interest_active = true;
   if (Msg* pending = notifier.interest_pending) {
     notifier.interest_pending = nullptr;
-    if (const uint32_t wake = port_for_key(notifier.kobj_data)) {
+    if (const uint32_t wake = port_for_key(notifier.interest_wake)) {
       notifier.interest_queued = true;
       enqueue(wake, pending);
     } else {
@@ -2450,23 +2451,35 @@ bool port_is_receive(uint32_t name) {
   return e && (e->recv || e->pset);
 }
 
-uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
+static uint64_t io_notifier_create(uint32_t wake_port, mig::Kobj kind, uint64_t data) {
   IpcHold h;
   Entry* wake = entry(wake_port);
   if (!wake || wake->dead_urefs || (!wake->recv && !wake->send_urefs) ||
       g->ports[wake->port].kind != Kind::kNormal) return 0;
   g->ports[wake->port].srights++;
-  const uint32_t service = alloc_port(Kind::kKobj);
-  g->ports[service].kobj = mig::Kobj::kIoObject;
-  g->ports[service].kobj_data = service_node;
-  g->ports[service].srights = 1;
   const uint32_t id = alloc_port(Kind::kKobj);
   Port& notifier = g->ports[id];
-  notifier.kobj = mig::Kobj::kIoInterest;
-  notifier.kobj_data = port_key(wake->port);
-  notifier.interest_service = service;
+  notifier.kobj = kind;
+  notifier.interest_wake = port_key(wake->port);
+  if (kind == mig::Kobj::kIoInterest) {
+    const uint32_t service = alloc_port(Kind::kKobj);
+    g->ports[service].kobj = mig::Kobj::kIoObject;
+    g->ports[service].kobj_data = data;
+    g->ports[service].srights = 1;
+    notifier.interest_service = service;
+  } else {
+    notifier.kobj_data = data;
+  }
   notifier.srights = 1;
   return port_key(id);
+}
+
+uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
+  return io_notifier_create(wake_port, mig::Kobj::kIoInterest, service_node);
+}
+
+uint64_t io_matching_create(uint32_t wake_port, uint32_t iterator) {
+  return io_notifier_create(wake_port, mig::Kobj::kIoIterator, iterator);
 }
 
 void io_interest_cancel(uint64_t key) {
@@ -2474,28 +2487,34 @@ void io_interest_cancel(uint64_t key) {
   drop_send(port_for_key(key));
 }
 
+bool io_interest_alive(uint64_t key) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  return id && port_for_key(g->ports[id].interest_wake);
+}
+
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size) {
   IpcHold h;
   const uint32_t id = port_for_key(key);
   if (!id) return false;
   Port& notifier = g->ports[id];
-  const uint32_t dest = port_for_key(notifier.kobj_data);
+  const uint32_t dest = port_for_key(notifier.interest_wake);
   if (!dest) return false;
-  // Every callback says the same (the gauge changed: read it), so one unread is enough,
-  // even while its receiver is suspended.
+  // One unread wakeup suffices: read the gauge or drain the matching iterator.
   if (notifier.interest_queued) return true;
-  const uint32_t service = notifier.interest_service;
-  g->ports[service].srights++;
   Msg* m = shm::make<Msg>();
   m->id = msg_id;
-  m->bits = 0x80000000u;
   m->dest_right = R_SEND;
   m->io_notifier = key;
-  m->ndesc = 1;
-  m->descs = shm::make<Desc>();
-  m->descs[0].type = 0;
-  m->descs[0].port = service;
-  m->descs[0].right = R_SEND;
+  if (const uint32_t service = notifier.interest_service) {
+    g->ports[service].srights++;
+    m->bits = 0x80000000u;
+    m->ndesc = 1;
+    m->descs = shm::make<Desc>();
+    m->descs[0].type = 0;
+    m->descs[0].port = service;
+    m->descs[0].right = R_SEND;
+  }
   m->body_len = size;
   m->body = static_cast<uint8_t*>(shm::alloc(size));
   memcpy(m->body, body, size);
