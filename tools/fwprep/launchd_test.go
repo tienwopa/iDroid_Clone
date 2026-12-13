@@ -790,6 +790,9 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		"System/Library/xpc",
 		"System/Library/LaunchDaemons",
 		"System/Library/LaunchAgents",
+		"Library/Apple/System/Library/LaunchDaemons",
+		"Library/Apple/System/Library/LaunchAgents",
+		"Library/Apple/System/Library/PrivateFrameworks/DeviceInterface.framework/Support",
 		"Library/LaunchAgents",
 		"Library/Application Support/iDroid",
 	} {
@@ -857,6 +860,48 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for name, job := range map[string]map[string]any{
+		"com.apple.usbmuxd.plist": {
+			"Label": "com.apple.usbmuxd", "RunAtLoad": true, "KeepAlive": true,
+		},
+		"com.apple.XProtect.daemon.scan.startup.plist": {
+			"Label": "com.apple.XProtect.daemon.scan.startup", "RunAtLoad": true,
+		},
+	} {
+		b, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "Library/Apple/System/Library/LaunchDaemons", name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deviceIfaceTarget := filepath.Join(root, "Library/Apple/System/Library/PrivateFrameworks/DeviceInterface.framework/Support/com.apple.deviceinterfaced.plist")
+	deviceIfaceBytes, err := plist.Marshal(map[string]any{
+		"Label":        "com.apple.deviceinterfaced",
+		"MachServices": map[string]any{"com.apple.deviceinterfaced.device-interface-client": true},
+		"LaunchEvents": map[string]any{"com.apple.iokit.matching": map[string]any{"usb": true}},
+	}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deviceIfaceTarget, deviceIfaceBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../PrivateFrameworks/DeviceInterface.framework/Support/com.apple.deviceinterfaced.plist",
+		filepath.Join(root, "Library/Apple/System/Library/LaunchDaemons/com.apple.deviceinterfaced.plist")); err != nil {
+		t.Fatal(err)
+	}
+	xpAgentBytes, err := plist.Marshal(map[string]any{
+		"Label":     "com.apple.XProtect.agent.scan.startup",
+		"RunAtLoad": true,
+	}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Library/Apple/System/Library/LaunchAgents/com.apple.XProtect.agent.scan.startup.plist"), xpAgentBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	oldMask := syscall.Umask(0o077)
 	err = jobCmd([]string{"-root", root})
@@ -869,7 +914,12 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	if b, err := os.ReadFile(stampPath); err != nil || string(b) != macLaunchdPruneVersion {
 		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
 	}
-	for _, rel := range []string{"System/Library/LaunchDaemons", "System/Library/LaunchAgents"} {
+	for _, rel := range []string{
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchAgents",
+		"Library/Apple/System/Library/LaunchDaemons",
+		"Library/Apple/System/Library/LaunchAgents",
+	} {
 		st, err := os.Stat(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("stat %s: %v", rel, err)
@@ -912,9 +962,48 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
 		"System/Library/LaunchAgents/com.apple.replayd.plist",
+		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
 			t.Errorf("expected %s removed after refresh (err=%v)", removed, err)
+		}
+	}
+	// XProtect startup scan definitions must keep their original startup triggers intact.
+	for _, rel := range []string{
+		"Library/Apple/System/Library/LaunchDaemons/com.apple.XProtect.daemon.scan.startup.plist",
+		"Library/Apple/System/Library/LaunchAgents/com.apple.XProtect.agent.scan.startup.plist",
+	} {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(b, &job); err != nil {
+			t.Fatalf("unmarshal %s: %v", rel, err)
+		}
+		if runAtLoad, _ := job["RunAtLoad"].(bool); !runAtLoad {
+			t.Errorf("%s lost RunAtLoad; XProtect jobs must remain intact", rel)
+		}
+	}
+	// Non-security hardware overlay jobs (including relative symlinks) lose LaunchEvents
+	// while keeping their on-demand MachServices intact.
+	{
+		rel := "Library/Apple/System/Library/LaunchDaemons/com.apple.deviceinterfaced.plist"
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(b, &job); err != nil {
+			t.Fatalf("unmarshal %s: %v", rel, err)
+		}
+		for _, k := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"} {
+			if _, exists := job[k]; exists {
+				t.Errorf("%s still has %s after refresh", rel, k)
+			}
+		}
+		if _, ok := job["MachServices"].(map[string]any); !ok {
+			t.Error("com.apple.deviceinterfaced.plist lost MachServices")
 		}
 	}
 

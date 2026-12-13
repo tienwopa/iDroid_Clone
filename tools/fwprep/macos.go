@@ -779,7 +779,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-3\n"
+const macLaunchdPruneVersion = "mac-4\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -957,75 +957,104 @@ func pruneMacLaunchd(root string) error {
 		}
 	}
 
-	laDir := filepath.Join(root, "System/Library/LaunchAgents")
-	laOrig := laDir + ".orig"
-	if _, err := os.Stat(laOrig); os.IsNotExist(err) {
-		if info, err := os.Stat(laDir); err == nil && info.IsDir() {
-			// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
-			laDis := laDir + ".disabled"
-			if disEntries, derr := os.ReadDir(laDis); derr == nil {
-				for _, e := range disEntries {
-					_ = os.Rename(filepath.Join(laDis, e.Name()), filepath.Join(laDir, e.Name()))
-				}
-				_ = os.RemoveAll(laDis)
-			}
-			if err := os.Rename(laDir, laOrig); err != nil {
-				return err
-			}
-		}
+	if err := pruneMacLaunchDir(root, "System/Library/LaunchAgents", macCoreAgents, true); err != nil {
+		return err
 	}
-	if origEntries, err := os.ReadDir(laOrig); err == nil {
-		if err := os.RemoveAll(laDir); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(laDir, 0o755); err != nil {
-			return err
-		}
-		for _, e := range origEntries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
-				continue
-			}
-			srcPath := filepath.Join(laOrig, e.Name())
-			rawAgent, err := os.ReadFile(srcPath)
-			if err != nil {
-				continue
-			}
-			baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-			if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
-				continue
-			}
-			var job map[string]any
-			if _, err := plist.Unmarshal(rawAgent, &job); err != nil || job == nil {
-				continue
-			}
-			label, _ := job["Label"].(string)
-			if macDisabledDaemons[label] || macDisabledAgents[label] {
-				continue
-			}
-			if prog := macJobProgram(job); prog != "" {
-				if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
-					continue
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchDaemons", macCoreDaemons, false); err != nil {
+		return err
+	}
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// pruneMacLaunchDir backs up relDir to relDir.orig on first run and rewrites it
+// without disabled jobs and without auto-start keys on non-core jobs.
+func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool) error {
+	dir := filepath.Join(root, relDir)
+	orig := dir + ".orig"
+	if _, err := os.Stat(orig); os.IsNotExist(err) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			if reabsorbDisabled {
+				// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
+				dis := dir + ".disabled"
+				if disEntries, derr := os.ReadDir(dis); derr == nil {
+					for _, e := range disEntries {
+						_ = os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name()))
+					}
+					_ = os.RemoveAll(dis)
 				}
 			}
-			dstPath := filepath.Join(laDir, e.Name())
-			if macCoreAgents[label] || macCoreAgents[baseLabel] {
-				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
-					return err
-				}
-				continue
-			}
-			delete(job, "RunAtLoad")
-			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
-			delete(job, "StartInterval")
-			delete(job, "StartCalendarInterval")
-			outAgent, err := plist.Marshal(job, plist.XMLFormat)
-			if err != nil {
-				continue
-			}
-			if err := os.WriteFile(dstPath, outAgent, 0o444); err != nil {
+			if err := os.Rename(dir, orig); err != nil {
 				return err
 			}
+		}
+	} else if err != nil {
+		return err
+	}
+	origEntries, err := os.ReadDir(orig)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, e := range origEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
+			continue
+		}
+		srcPath := filepath.Join(orig, e.Name())
+		rawJob, err := os.ReadFile(srcPath)
+		if err != nil {
+			continue
+		}
+		baseLabel := strings.TrimSuffix(e.Name(), ".plist")
+		if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
+			continue
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(rawJob, &job); err != nil || job == nil {
+			continue
+		}
+		label, _ := job["Label"].(string)
+		if macDisabledDaemons[label] || macDisabledAgents[label] {
+			continue
+		}
+		if prog := macJobProgram(job); prog != "" {
+			if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
+				continue
+			}
+		}
+		dstPath := filepath.Join(dir, e.Name())
+		// Never suppress XProtect security scan definitions in the Library/Apple overlay.
+		if core[label] || core[baseLabel] ||
+			strings.HasPrefix(label, "com.apple.XProtect") ||
+			strings.HasPrefix(baseLabel, "com.apple.XProtect") ||
+			strings.HasPrefix(label, "com.apple.Xprotect") ||
+			strings.HasPrefix(baseLabel, "com.apple.Xprotect") {
+			if err := os.WriteFile(dstPath, rawJob, 0o444); err != nil {
+				return err
+			}
+			continue
+		}
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+		outJob, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			continue
+		}
+		if err := os.WriteFile(dstPath, outJob, 0o444); err != nil {
+			return err
 		}
 	}
 	return nil
