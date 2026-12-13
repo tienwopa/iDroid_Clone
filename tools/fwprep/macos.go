@@ -175,6 +175,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		batteryService(id),
 	}
 
 	// APFS storage hierarchy for macOS (System sealed + Data RW + Preboot + VM + iSC).
