@@ -1310,4 +1310,75 @@ func TestEnsureMacDNSJob(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")); !os.IsNotExist(err) {
 		t.Errorf("dev.idroid.dns.plist still exists after binary removed (err=%v)", err)
 	}
+
+	// 4. An outdated cache-patches.version triggers repairMacOSData -> applyMacLaunchdPruning
+	// inside refreshMacCachePatches; jobCmd must still leave dev.idroid.dns registered in a
+	// single invocation (not wiped by re-pruning from launchd.plist.orig).
+	if err := os.WriteFile(dnsBin, []byte("dns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dyldDir := filepath.Join(root, "System/Library/dyld")
+	if err := os.MkdirAll(dyldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dyldDir, "dyld_shared_cache_arm64e"), []byte("not-a-cache"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stampPath := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stampPath, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd with outdated cache-patches.version: %v", err)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
+	if lds[dnsJobKey] == nil {
+		t.Error("dev.idroid.dns was wiped from launchd.plist after refreshMacCachePatches")
+	}
+	mdnsServices = lds[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
+	if mdnsServices["com.apple.dnssd.service"] != nil {
+		t.Error("mDNSResponder regained com.apple.dnssd.service after refreshMacCachePatches")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")); err != nil {
+		t.Errorf("dev.idroid.dns.plist missing after refreshMacCachePatches: %v", err)
+	}
+
+	// 5. Removing both the binary and the standalone plist while dev.idroid.dns remains in
+	// launchd.plist must still clean launchd.plist and restore mDNSResponder's service.
+	if err := os.Remove(dnsBin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatalf("jobCmd after removing binary and standalone plist: %v", err)
+	}
+	raw, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds = doc["LaunchDaemons"].(map[string]any)
+	if lds[dnsJobKey] != nil {
+		t.Error("dev.idroid.dns still in launchd.plist after both binary and standalone plist removed")
+	}
+	mdnsServices = lds[mdnsJobKey].(map[string]any)["MachServices"].(map[string]any)
+	if mdnsServices["com.apple.dnssd.service"] != true {
+		t.Error("mDNSResponder did not regain com.apple.dnssd.service after both binary and standalone plist removed")
+	}
 }

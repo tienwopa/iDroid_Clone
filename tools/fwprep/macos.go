@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -838,11 +839,6 @@ func ensureMacDNSJob(root string) error {
 	if plistErr != nil && !os.IsNotExist(plistErr) {
 		return plistErr
 	}
-	// Fast path: when neither the binary nor its daemon plist exists, leave launchd.plist untouched.
-	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) {
-		return nil
-	}
-
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -850,6 +846,11 @@ func ensureMacDNSJob(root string) error {
 			return nil
 		}
 		return err
+	}
+	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
+	// does not reference dev.idroid.dns, leave launchd.plist untouched.
+	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+		return nil
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
