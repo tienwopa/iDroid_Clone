@@ -344,7 +344,11 @@ Sys do_mmap(const uint64_t* a) {
   bool shared = (flags & d::MAP_SHARED_) || (anon && (flags & d::MAP_JIT_));
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
-  if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
+  // Only large sparse anonymous reservations (e.g. WebKit's 128 GiB Gigacage) need
+  // MAP_NORESERVE to bypass Linux overcommit; setting it on small stacks/heaps lets
+  // mprotect(PROT_NONE) guard pages merge their anon_vma into reserve_all()'s giant
+  // PROT_NONE|MAP_NORESERVE VMA, which slows down fork().
+  if ((flags & d::MAP_NORESERVE_) || (anon && !shared && len >= (256ull << 20))) lflags |= MAP_NORESERVE;
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
