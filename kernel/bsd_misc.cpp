@@ -27,6 +27,8 @@
 #include "vm.h"
 #include "gen/trap_names.inc"
 
+namespace idroid { extern char g_exe_path[1024]; }
+
 namespace idroid::trap {
 namespace {
 
@@ -155,7 +157,15 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
   if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
   uint64_t key = fileport::keep(fd);
-  if (!key) return Sys::fail(d::err(errno));
+  if (!key) {
+    int error = errno;
+    // A child inherits the warning state, but has its own descriptor table.
+    static std::atomic<pid_t> warned{0};
+    pid_t pid = getpid();
+    if (error != EBADF && warned.exchange(pid) != pid)
+      logf("ikernel: %s: no fileport for fd %d: %s", g_exe_path, fd, strerror(error));
+    return Sys::fail(d::err(error));
+  }
   uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
   if (!name || idroid_guest_store32(gp<void>(name_out), name) < 0) {
     if (name) ipc::port_deallocate(name);

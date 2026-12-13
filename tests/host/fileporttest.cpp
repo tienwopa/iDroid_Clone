@@ -185,8 +185,43 @@ static void record_lock() {
   close(fd);
 }
 
+// Lower limits only in a disposable child. Raising the hard limit depends
+// on capabilities, not the uid. Exercise both possible outcomes.
+static void limits(rlim_t soft, rlim_t hard) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    rlimit initial{soft, hard}, was, now;
+    assert(!setrlimit(RLIMIT_NOFILE, &initial));
+    assert(fileport::raise_open_files(was, now));
+    assert(was.rlim_cur == soft && was.rlim_max == hard);
+    assert(now.rlim_max == hard || now.rlim_max == fileport::kOpenFiles);
+    assert(now.rlim_cur == (now.rlim_max < fileport::kOpenFiles ? now.rlim_max : fileport::kOpenFiles));
+    log_init();
+    assert(fcntl(kLogFd, F_GETFD) >= 0);
+    ipc::init(100);
+    fileport::init();
+    if (now.rlim_cur > fileport::kPrivate) {
+      assert(fileport::is_endpoint(fileport::kPrivate));
+      read_only();
+    } else {
+      int fd = open("/dev/null", O_RDONLY);
+      assert(fd >= 0 && !fileport::keep(fd) && errno == EINVAL);
+    }
+    _exit(0);
+  }
+  reap(child);
+}
+
 int main() {
+  rlimit was, now;
+  assert(fileport::raise_open_files(was, now));
+  if (was.rlim_cur >= fileport::kOpenFiles)
+    assert(now.rlim_cur == was.rlim_cur && now.rlim_max == was.rlim_max);
   shm::init();
+  limits(1024, 1024);
+  if (now.rlim_max >= 4096) limits(512, 4096);
+  if (now.rlim_max >= fileport::kOpenFiles) limits(1024, fileport::kOpenFiles);
   log_init();
   pid_t child = fork();
   assert(child >= 0);
