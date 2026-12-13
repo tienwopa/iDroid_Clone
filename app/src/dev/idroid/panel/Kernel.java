@@ -118,6 +118,9 @@ final class Kernel {
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        File ended = new File(home, "ikernel.reboot");
+        ended.delete();  // what an earlier system said as it ended
+        final int thisBoot = generation;
         try {
             process = new ProcessBuilder(cmd)
                     .directory(home)
@@ -133,6 +136,7 @@ final class Kernel {
             panelPort = port;
             savePort(c, port);
             Log.i(TAG, "booted: " + ikernel);
+            watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
             return launchFailed(c, boot, "cannot start ikernel", e);
@@ -259,6 +263,62 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** What the activity on screen does when iOS ends itself (MainActivity). */
+    interface EndListener {
+        /** Called on no particular thread; the system is off and, for a restart, not yet booted. */
+        void onEnd(boolean restart);
+    }
+
+    /** The activity on screen's, or null: then a restart boots here, and the next start shows it. */
+    static volatile EndListener onEnd;
+
+    /** launchd's exit status after reboot() (kernel/bsd_misc.cpp), when ikernel.reboot is missing. */
+    private static final int HALT_STATUS = 'H', RESTART_STATUS = 'R';
+
+    /**
+     * iOS's shut down and restart (tiann/iDroid#264): launchd ends them with reboot(), which
+     * ikernel answers by writing ikernel.reboot beside the root ("halt" or "restart"), and
+     * ending launchd's process with status 'H' or 'R'. If the boot that started `p` is still
+     * the latest, under the lock a boot and a watcher's report share, its end is taken as
+     * intended: the marker is consumed, the boot's generation moves on (so the boot watcher
+     * does not report it as a failure), and the system is shut down. Then the activity on
+     * screen is told (onEnd): it closes for a shut down, and boots again and recreates its
+     * links (new ports) for a restart.
+     */
+    private static void watchEnd(Context c, Process p, File ended, int boot) {
+        Thread t = new Thread(() -> {
+            try {
+                p.waitFor();
+            } catch (InterruptedException e) {
+                return;
+            }
+            boolean restart;
+            synchronized (bootLock) {
+                if (boot != generation) return;  // a later boot owns the marker and the screen
+                String how = null;
+                try {
+                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                            java.nio.charset.StandardCharsets.US_ASCII).trim();
+                } catch (IOException e) {
+                    // none: the status says it, or the system ended otherwise
+                }
+                ended.delete();
+                int status = p.exitValue();
+                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
+                ++generation;  // this boot's end is no failure
+                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+            }
+            shutdown();
+            EndListener l = onEnd;
+            if (l != null) l.onEnd(restart);
+            else if (restart) boot(c);
+        }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Powers the phone off: ends every guest process. */

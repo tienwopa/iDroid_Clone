@@ -19,6 +19,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "trap.h"
@@ -298,8 +299,43 @@ int32_t audit_auid_of(int32_t asid) {
   return s ? s->auid : -1;
 }
 
+// launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
+// restart by it when ikernel.reboot is missing.
+constexpr int kRebootHaltStatus = 'H', kRebootRestartStatus = 'R';
+
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
+    case B_reboot: {
+      // reboot(howto, message): launchd ends a shut down or a restart with it, once its jobs
+      // have ended (tiann/iDroid#264: Power Off stayed on the spinner, the call answered
+      // ENOSYS). Here the system ends: launchd's process exits, and a file beside the root
+      // tells the app whether to boot again (RB_HALT, 0x8, clear) or not. The app ends what
+      // is left of the system's processes. Only launchd may; others get EPERM, as a process
+      // without the privilege would on XNU.
+      const uint32_t howto = static_cast<uint32_t>(a[0]);
+      const bool halt = howto & 0x8;
+      const int32_t pid = proc::self_pid();
+      logf("ikernel: reboot(%#x) from pid %d: %s", howto, pid, pid != 1 ? "refused" : halt ? "shut down" : "restart");
+      if (pid != 1) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      // Said twice: in the file, and in launchd's exit status ('H' or 'R'), which the app
+      // reads when the file could not be written whole.
+      char marker[path::kMax + 32];
+      snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
+      const char* word = halt ? "halt\n" : "restart\n";
+      FILE* f = fopen(marker, "w");
+      bool written = f && fputs(word, f) >= 0;
+      if (f && fclose(f) != 0) written = false;
+      if (!written) {
+        logf("ikernel: %s: %s", marker, strerror(errno));
+        unlink(marker);  // a partial file is no answer; the status still is
+      }
+      const int status = halt ? kRebootHaltStatus : kRebootRestartStatus;
+      proc::on_exit(status << 8);
+      _exit(status);
+    }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
