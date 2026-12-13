@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:53:28 +0800
+Subject: [PATCH] guest: track no-copy memory shadows per Metal resource
+
+Record shadow ownership when a buffer, buffer texture or texture view is created. A live no-copy buffer can then coexist with the encoder's kept-id cache for ordinary resources. Exercise writeback through a view of a view after a read-only residency declaration and a plain binding.
+
+Upstream-Status: Pending
+Signed-off-by: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+---
+ guest/bundle/src/RgfxBuffer.mm         |  1 +
+ guest/bundle/src/RgfxCommandObjects.mm |  9 ++++-----
+ guest/bundle/src/RgfxResource.h        |  3 +++
+ guest/bundle/src/RgfxTexture.mm        |  2 ++
+ guest/bundle/tests/shell_tests.mm      | 10 ++++++++++
+ 5 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxBuffer.mm b/guest/bundle/src/RgfxBuffer.mm
+index c6833697d53003f7175db75425793a6f4955278f..78f08e2d7cc893c5d2845d48a9acda99e14cb740 100644
+--- a/guest/bundle/src/RgfxBuffer.mm
++++ b/guest/bundle/src/RgfxBuffer.mm
+@@ -551,6 +551,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
+ 	if (buffer == nil)
+ 		return nil;
+ 	buffer->_ownsAddress = made.ownsAddress;
++	buffer->_rgfxHasMemoryShadow = shadow != nullptr;
+ 	buffer->_shadow = std::move(shadow);
+ 	if (made.ownsAddress)
+ 		rgfxOwesEscapeNote(buffer, options, serializer);
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0b5a85838ca541b9e77b9b4c279f003c10398933..b4967405501308537f7d0e344fa283cf570dcea6 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -284,11 +284,11 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 	}
+ 	__unsafe_unretained RgfxResource *r = (RgfxResource *)obj;
+ 	const bool surface = r->_rgfxSurfaceRoot != nil;
+-	const bool shadows = RgfxMemoryShadow::anyLive();
++	const bool shadow = r->_rgfxHasMemoryShadow;
+ 	if (how != kRgfxNamed) {
+ 		if (overSurface != nullptr)
+ 			*overSurface = surface;
+-		if (enc != nullptr && shadows)
++		if (enc != nullptr && shadow)
+ 			rgfxNoteShadowAs(enc, obj, how);
+ 		if (surface)
+ 			rgfxIOSurfaceNoteUse(enc, obj);
+@@ -300,9 +300,8 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 			__atomic_store_n(&r->_rgfxKeptBy, stamp, __ATOMIC_RELAXED);
+ 			enc->keep((__bridge const void *)obj);
+ 		}
+-		// With no copy of app memory alive, this one has none, and never will: a resource's
+-		// copy is made with it.
+-		if (!surface && !shadows)
++		// Repeated names of this resource need no sync, even if another resource has a shadow.
++		if (!surface && !shadow)
+ 			enc->namedNote((__bridge const void *)obj, id);
+ 	}
+ 	return id;
+diff --git a/guest/bundle/src/RgfxResource.h b/guest/bundle/src/RgfxResource.h
+index 8c6599c65143f862c2c19823443c7ebee865a229..dcad0aae26592d43434337e9d995ffbbc371352f 100644
+--- a/guest/bundle/src/RgfxResource.h
++++ b/guest/bundle/src/RgfxResource.h
+@@ -70,6 +70,9 @@ NS_ASSUME_NONNULL_BEGIN
+ 	// and for a texture or view over one whose note is yet to go, cleared once the buffer's note
+ 	// is posted, and never set again. Read and written by atomic builtins.
+ 	uint8_t _rgfxEscape;
++	// Set at construction for a buffer that shadows app memory and textures over its bytes,
++	// including views of views. An encoder can keep every other non-surface resource by id.
++	bool _rgfxHasMemoryShadow;
+ 	// The command buffers in flight that name the object's memory: submitted and not yet
+ 	// complete (RgfxInFlightBegin, RgfxInFlightEnd), counted where `_rgfxInFlightAt` points: at
+ 	// `_rgfxInFlight`, or at the count of the object whose memory it lies over (a view's texture,
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index b0b160bf4812227b19412cf631f9ed5df3987f86..ddb3fb1b5508b32f5a952e88e3393c527d3c1629 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -1623,6 +1623,7 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
+ 		// (RgfxEscapes).
+ 		if (RgfxIsResource(buffer)) {
+ 			RgfxResource *under = (RgfxResource *)buffer;
++			t->_rgfxHasMemoryShadow = under->_rgfxHasMemoryShadow;
+ 			t->_rgfxInFlightAt = under->_rgfxInFlightAt;
+ 			t->_rgfxEscape = __atomic_load_n(&under->_rgfxEscape, __ATOMIC_RELAXED);
+ 		}
+@@ -2152,6 +2153,7 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 		view->_rgfxEscape = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED);
+ 		// A view of a texture over an IOSurface writes and reads the surface's texels.
+ 		view->_rgfxSurfaceRoot = _rgfxSurfaceRoot;
++		view->_rgfxHasMemoryShadow = _rgfxHasMemoryShadow;
+ 		view->_parentLevel = static_cast<NSUInteger>(base);
+ 		view->_parentSlice = subrange ? slices.location : 0;
+ 		// The view's storage is its texture's, and so are its layout's choices.
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index d9e6b53afc45d9f3de897437af578369cd2cc29d..2f55c5112bb6bd7392c9e77ad07172f071248f25 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -17448,6 +17448,16 @@ void test_binds_note_shadow_writes()
+ 			[ce setTexture:reads atIndex:0];
+ 			[ce setTexture:writes atIndex:1];
+ 		}, 0x2010));
++		// A view of a view still writes the no-copy buffer. A plain binding between the
++		// two uses must not hide the second one from the encoder's resource cache.
++		id<MTLTexture> view = [writes newTextureViewWithPixelFormat:writes.pixelFormat];
++		id<MTLTexture> nested = [view newTextureViewWithPixelFormat:writes.pixelFormat];
++		CHECK(nested != nil);
++		CHECK(writtenBack([&](id<MTLComputeCommandEncoder> ce) {
++			[ce useResource:nested usage:MTLResourceUsageRead];
++			[ce setBuffer:plain offset:0 atIndex:0];
++			[ce setTexture:nested atIndex:0];
++		}, 0x2020));
+ 		id<MTLTexture> both[2] = {reads, nil};
+ 		CHECK(!writtenBack([&](id<MTLComputeCommandEncoder> ce) {
+ 			[ce setTextures:both withRange:NSMakeRange(0, 2)];

@@ -25,7 +25,8 @@ import java.nio.ByteOrder;
  * changing there.
  */
 final class BatteryLink {
-    private static final int MAGIC = 0x54424449;  // 'IDBT'
+    private static final byte[] LEGACY_MAGIC = {'I', 'D', 'B', 'T'};
+    private static final int MAGIC_V2 = 0x32424449;  // 'IDB2'
     private static BatteryLink instance;
 
     private final Context app;
@@ -34,6 +35,7 @@ final class BatteryLink {
     private boolean fresh;  // `last` is not yet sent over the connection there is
     private LocalSocket socket;  // the connection, under `lock`
     private boolean started;
+    private boolean capacityReports;  // used only by the writer thread, per connection
 
     private BatteryLink(Context c) {
         app = c;
@@ -115,8 +117,8 @@ final class BatteryLink {
         int microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
         int charge = microampHours == Integer.MIN_VALUE || microampHours <= 0 ? -1 : microampHours / 1000;
         int cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1) : -1;
-        ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        b.putInt(MAGIC);
+        ByteBuffer b = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(MAGIC_V2);
         b.putInt(percent);
         b.putInt(status);
         b.putInt(plugged);
@@ -126,6 +128,7 @@ final class BatteryLink {
         b.putInt(current);
         b.putInt(charge);
         b.putInt(cycles);
+        b.putInt(i.getIntExtra(BatteryManager.EXTRA_CAPACITY_LEVEL, BatteryManager.BATTERY_CAPACITY_LEVEL_UNKNOWN));
         synchronized (lock) {
             last = b.array();
             fresh = true;
@@ -157,7 +160,12 @@ final class BatteryLink {
             try {
                 if (s == null) s = connect();
                 OutputStream out = s.getOutputStream();
-                out.write(report);
+                if (capacityReports) {
+                    out.write(report);
+                } else {
+                    out.write(LEGACY_MAGIC);
+                    out.write(report, 4, 36);
+                }
                 out.flush();
             } catch (IOException e) {
                 lost(s);
@@ -176,6 +184,16 @@ final class BatteryLink {
             s.connect(new LocalSocketAddress(socketPath(app).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("unexpected battery socket peer");
+            // Older listeners only read. Give the version greeting a bounded wait
+            // before sending their original 40-byte report.
+            s.setSoTimeout(250);
+            try {
+                capacityReports = s.getInputStream().read() == 2;
+            } catch (IOException noGreeting) {
+                capacityReports = false;
+            } finally {
+                s.setSoTimeout(0);
+            }
         } catch (IOException e) {
             s.close();
             throw e;
@@ -183,7 +201,7 @@ final class BatteryLink {
         synchronized (lock) {
             socket = s;
         }
-        // ikernel never writes: the end of the stream is the end of the system that served it
+        // After the greeting, the end of the stream is the end of the system that served it
         // (a write to it would be lost without an error), and the next one is connected to.
         new Thread(() -> {
             try {

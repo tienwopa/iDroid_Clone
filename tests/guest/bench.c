@@ -50,6 +50,17 @@ int main(int argc, char** argv) {
   }
   printf("%-26s %10.2f ms\n", "port alloc+destruct x50000", now_ms() - t);
 
+  host_t host = mach_host_self();
+  t = now_ms();
+  for (int i = 0; i < 20000; ++i) {
+    host_sched_info_data_t info;
+    mach_msg_type_number_t count = HOST_SCHED_INFO_COUNT;
+    kern_return_t kr = host_info(host, HOST_SCHED_INFO, (host_info_t)&info, &count);
+    must(kr == KERN_SUCCESS && count == HOST_SCHED_INFO_COUNT && info.min_quantum > 0, "host_info", i);
+  }
+  printf("%-26s %10.2f ms\n", "host_info RPC x20000", now_ms() - t);
+  mach_port_deallocate(mach_task_self(), host);
+
   t = now_ms();
   for (int i = 0; i < 20000; ++i) {
     struct stat st;

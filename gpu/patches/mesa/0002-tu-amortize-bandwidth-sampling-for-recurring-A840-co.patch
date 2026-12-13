@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 14:13:24 +0800
+Subject: [PATCH] tu: amortize bandwidth sampling for recurring A840 compositor
+ passes
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Inappropriate [iDroid A840 profile]
+---
+ src/freedreno/vulkan/tu_autotune.cc | 31 +++++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index ce8927f3efe71cd9ca2a4eab3891342c214c7deb..ae89a3d7ecd7ed5225b17a1f70f14567bc797bb1 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1042,13 +1042,32 @@ struct tu_autotune::rp_history {
+    struct bandwidth_algo {
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
++      std::atomic<uint32_t> reusable_draw_count{0};
++      std::atomic<uint32_t> reuse_index{0};
+ 
+     public:
+-      void update(uint32_t samples)
++      void update(uint32_t samples, uint32_t draws, bool sparse_sampling)
+       {
++         if (sparse_sampling) {
++            const uint32_t previous = mean_samples_passed.get();
++            const uint32_t delta = MAX2(samples, previous) - MIN2(samples, previous);
++            /* Only reuse after completed observations agree to within 1/8.
++             * A change in coverage or draw count returns to full sampling. */
++            const bool stable = !mean_samples_passed.empty() && delta <= previous / 8;
++            reusable_draw_count.store(stable ? draws : 0, std::memory_order_relaxed);
++         }
+          mean_samples_passed.add(samples);
+       }
+ 
++      bool reuse_sample(uint32_t draws)
++      {
++         if (!draws || draws != reusable_draw_count.load(std::memory_order_relaxed))
++            return false;
++         /* Check coverage at least every fourth occurrence, even if the
++          * draw count stayed the same. No additional fence or readback. */
++         return (reuse_index.fetch_add(1, std::memory_order_relaxed) & 3u) != 0;
++      }
++
+       render_mode get_optimal_mode(rp_history &history,
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+@@ -1367,7 +1386,7 @@ struct tu_autotune::rp_history {
+       config_t at_config = at.active_config.load();
+ 
+       if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
+-         bandwidth.update(entry.get_samples_passed());
++         bandwidth.update(entry.get_samples_passed(), entry.draw_count, at.device->physical_device->idroid_a840);
+       if (entry_config.test(metric_flag::TS)) {
+          if (entry.sysmem) {
+             uint64_t rp_duration = entry.get_rp_duration();
+@@ -1955,6 +1974,14 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
++   /* A840 emits ZPASS_DONE around each GMEM tile for a sample. Repeated
++    * compositor passes can use the completed estimate without reserving
++    * a result BO or emitting those events. Timing/preemption modes still
++    * receive every metric they requested. */
++   if (device->physical_device->idroid_a840 && config.is_enabled(algorithm::BANDWIDTH) &&
++       !config.test(metric_flag::TS) && history.bandwidth.reuse_sample(rp_state->drawcall_count))
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++
+    *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {

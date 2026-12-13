@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 20:11:56 +0800
+Subject: [PATCH] Window: pass opaque compositor coverage to the Vulkan runtime
+
+Forward the clipped viewport of the fixed colour and scanout shaders. Check full and inset images against independent previous drawable contents, including all four borders and a small inset.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@localhost>
+---
+ .../src/core/platform/command.rs              | 11 ++-
+ .../src/rt_platform/command.rs                | 19 +++-
+ .../src/rt_platform/render.rs                 |  2 +-
+ crates/reims-vgpu/src/graphics/sink.rs        | 96 ++++++++++---------
+ 4 files changed, 80 insertions(+), 48 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/command.rs b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+index 8f6d9a13c36e82663eb292642820d3d14cded188..097bd6689cc55f3d083535b58dc8bb74ab9dd81a 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/command.rs
+@@ -5,7 +5,7 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+ use super::event::EventRef;
+-use super::types::{CommandBufferStatus, NsErrorText};
++use super::types::{CommandBufferStatus, MtlScissorRect, NsErrorText};
+ use super::values::ComputePassDesc;
+ use super::{Handle, Platform};
+ use crate::core::raise::{OnFault, RaiseResult};
+@@ -404,6 +404,15 @@ pub trait CommandBuffer<P: Platform>: Handle {
+         on: OnFault,
+         render_pass_descriptor: &P::RenderPassDescriptor,
+     ) -> RaiseResult<Option<P::RenderEncoder>>;
++    /// A window-sink draw whose opaque shader replaces every pixel inside its coverage.
++    fn display_render_encoder(
++        &self,
++        on: OnFault,
++        pass: &P::RenderPassDescriptor,
++        _coverage: Option<MtlScissorRect>,
++    ) -> RaiseResult<Option<P::RenderEncoder>> {
++        self.render_encoder(on, pass)
++    }
+     /// sel: setProtectionOptions: SPI — (the type-5 envelope),
+     /// Declared on `MTLCommandBufferSPI` (`uint64_t`).
+     /// Reached both under a handler and with none: `on` says which this call is.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 537d32449964302a655e7cc460ffdada07ba80ce..25022254ad9e692e4c0260b59da2d99c611b0793 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -150,7 +150,7 @@ use crate::core::platform::command::{
+ };
+ use crate::core::platform::event::EventRef;
+ use crate::core::platform::os::Clock as _;
+-use crate::core::platform::types::{CommandBufferStatus, NsErrorText};
++use crate::core::platform::types::{CommandBufferStatus, MtlScissorRect, NsErrorText};
+ use crate::core::platform::values::ComputePassDesc;
+ use crate::core::platform::{Handle, ObjId, Platform};
+ use crate::core::raise::refusals;
+@@ -1563,6 +1563,15 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+         &self,
+         on: OnFault,
+         render_pass_descriptor: &<RtPlatform as Platform>::RenderPassDescriptor,
++    ) -> RaiseResult<Option<<RtPlatform as Platform>::RenderEncoder>> {
++        self.display_render_encoder(on, render_pass_descriptor, None)
++    }
++
++    fn display_render_encoder(
++        &self,
++        on: OnFault,
++        render_pass_descriptor: &<RtPlatform as Platform>::RenderPassDescriptor,
++        coverage: Option<MtlScissorRect>,
+     ) -> RaiseResult<Option<<RtPlatform as Platform>::RenderEncoder>> {
+         let recorded_call = crate::recorder::rec_call!(
+             "renderCommandEncoderWithDescriptor:",
+@@ -1577,7 +1586,13 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     Ok(pass) => pass,
+                     Err(why) => return Ok(refused_metal(sel, &why)),
+                 };
+-                Ok(match self.rt.render_command_encoder(&pass) {
++                let opened = if let Some(rect) = coverage {
++                    self.rt
++                        .render_command_encoder_overwriting_color(&pass, super::render::scissor(rect))
++                } else {
++                    self.rt.render_command_encoder(&pass)
++                };
++                Ok(match opened {
+                     Ok(encoder) => {
+                         super::precision::noted(sel, pass.precision_notes());
+                         let (mark, kept) = (self.opened(), self.kept.clone());
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..3a5c8ef7810a28a79f65a28fae0fefada5569cc2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1076,7 +1076,7 @@ fn viewport(v: MtlViewport) -> rt::Viewport {
+ }
+ 
+ /// rt's scissor rectangle of Metal's.
+-fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
++pub(super) fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
+     rt::ScissorRect {
+         x: r.x,
+         y: r.y,
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index f26c7b8db48f3008aea7274eeb67de5ef9a3e010..e3d728c04874877df6d36ecd39b40793e7d46aaf 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -1513,6 +1513,43 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         Some(buffer)
+     }
+ 
++    /// Opens the pass shared by the opaque colour and scanout shaders.
++    fn window_color_encoder(
++        &self,
++        command_buffer: &P::CommandBuffer,
++        texture: &P::Texture,
++        at: PixelRect,
++    ) -> Option<P::RenderEncoder> {
++        let load = pass_load::<P>(texture, at);
++        let pass = self.platform.render_pass_descriptor();
++        no_catch(pass.set_color_attachment(
++            OnFault::Die,
++            0,
++            &ColorAttachmentSet {
++                texture: Some(Some(texture)),
++                load_action: Some(load),
++                store_action: Some(STORE_ACTION_STORE),
++                clear_color: Some(ClearColor {
++                    red: 0.0,
++                    green: 0.0,
++                    blue: 0.0,
++                    alpha: 1.0,
++                }),
++                ..ColorAttachmentSet::default()
++            },
++        ));
++        no_catch(command_buffer.display_render_encoder(
++            OnFault::Die,
++            &pass,
++            Some(MtlScissorRect {
++                x: at.x,
++                y: at.y,
++                width: at.width,
++                height: at.height,
++            }),
++        ))
++    }
++
+     /// Encodes into `command_buffer` a render pass that clears `texture` to black where `at` does
+     /// not cover it ([`pass_load`]) and draws `read` over `at` through `color`, the colour of
+     /// `changes` changes: through the colour's
+@@ -1788,24 +1825,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             }
+             Read::Surface(_) => None,
+         };
+-        let pass = self.platform.render_pass_descriptor();
+-        no_catch(pass.set_color_attachment(
+-            OnFault::Die,
+-            0,
+-            &ColorAttachmentSet {
+-                texture: Some(Some(texture)),
+-                load_action: Some(pass_load::<P>(texture, at)),
+-                store_action: Some(STORE_ACTION_STORE),
+-                clear_color: Some(ClearColor {
+-                    red: 0.0,
+-                    green: 0.0,
+-                    blue: 0.0,
+-                    alpha: 1.0,
+-                }),
+-                ..ColorAttachmentSet::default()
+-            },
+-        ));
+-        let Some(encoder) = no_catch(command_buffer.render_encoder(OnFault::Die, &pass)) else {
++        let Some(encoder) = self.window_color_encoder(command_buffer, texture, at) else {
+             fold(recorded, Encoded::REFUSED);
+             return None;
+         };
+@@ -1945,24 +1965,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             width,
+             height,
+         };
+-        let pass = self.platform.render_pass_descriptor();
+-        no_catch(pass.set_color_attachment(
+-            OnFault::Die,
+-            0,
+-            &ColorAttachmentSet {
+-                texture: Some(Some(texture)),
+-                load_action: Some(pass_load::<P>(texture, at)),
+-                store_action: Some(STORE_ACTION_STORE),
+-                clear_color: Some(ClearColor {
+-                    red: 0.0,
+-                    green: 0.0,
+-                    blue: 0.0,
+-                    alpha: 1.0,
+-                }),
+-                ..ColorAttachmentSet::default()
+-            },
+-        ));
+-        let Some(encoder) = no_catch(command_buffer.render_encoder(OnFault::Die, &pass)) else {
++        let Some(encoder) = self.window_color_encoder(&command_buffer, texture, at) else {
+             fold(recorded, Encoded::REFUSED);
+             return None;
+         };
+@@ -4381,11 +4384,16 @@ mod tests {
+         ];
+         let mut changes = 0;
+         for drawable in [(1001_u32, 7_u32), (67, 33), (17, 5), (64, 32)] {
+-            let modes = [drawable, (drawable.0 / 16 * 16, drawable.1 / 2 * 2)];
+-            for (i, mode) in modes.into_iter().enumerate() {
+-                if i == 1 && mode == drawable {
+-                    continue;
+-                }
++            let aligned = (drawable.0 / 16 * 16, drawable.1 / 2 * 2);
++            let mut placements = vec![(drawable, (0, 0))];
++            if aligned != drawable {
++                placements.push((aligned, (0, 0)));
++            }
++            if drawable == (67, 33) {
++                // Four unequal borders around a nearly full draw and a small inset.
++                placements.extend([((61, 27), (2, 1)), ((9, 7), (11, 6))]);
++            }
++            for (mode, (left, top)) in placements {
+                 let (width, height) = mode;
+                 let pixels = |pixel: &dyn Fn((u32, u32)) -> [u8; 4]| -> Vec<u8> {
+                     (0..height)
+@@ -4426,8 +4434,8 @@ mod tests {
+                 let draw =
+                     ScanoutDraw::new(Arc::clone(platform), &region, &shown, &presented).unwrap();
+                 let image = PixelRect {
+-                    x: 0,
+-                    y: 0,
++                    x: u64::from(left),
++                    y: u64::from(top),
+                     width: u64::from(width),
+                     height: u64::from(height),
+                 };
+@@ -4490,7 +4498,7 @@ mod tests {
+                     );
+                     let outside = (first.chunks(4).enumerate()).find(|(p, px)| {
+                         let (x, y) = (*p as u32 % drawable.0, *p as u32 / drawable.0);
+-                        (x >= width || y >= height) && *px != [0, 0, 0, 255]
++                        (x < left || x >= left + width || y < top || y >= top + height) && *px != [0, 0, 0, 255]
+                     });
+                     assert_eq!(outside, None, "{case}: not black outside the image");
+                 }

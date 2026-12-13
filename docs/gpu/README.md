@@ -7,6 +7,8 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Adreno 840 on KGSL](adreno-840-kgsl.md) covers the standalone driver’s display layout, timeline waits and measurements on SM8850.
+
 - [In-place attachment reads (`[[color(n)]]`) on Adreno](in-place-attachment-reads.md) —
   root-cause analysis of the App Library / Today View speckle on Adreno 840 (four stacked
   causes, including the Qualcomm FlexRender single-subpass bug), the four-part fix in

@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 20:11:56 +0800
+Subject: [PATCH] Runtime: clear only pixels outside opaque window draws
+
+Allow the host compositor to supply its first draw coverage on a single direct colour target. Leave ordinary Metal encoders and their attachment reads unchanged. Keep a full load-op clear for small draws and clear the exposed border rectangles for a nearly full draw.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@localhost>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 85 +++++++++++++++++++
+ .../src/render_encoder.rs                     | 35 +++++++-
+ crates/metal2vulkan-runtime/src/tests/draw.rs | 10 ++-
+ 3 files changed, 127 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..dee465e2f2a174081daac19b3a609a5ec5d17acb 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -924,7 +924,92 @@ thread_local! {
+     pub(crate) static TARGET_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
+ 
++/// Rectangles outside the window sink's opaque draw, cleared as one Vulkan command.
++pub(crate) struct DisplayBorders {
++    pub(crate) attachment: vk::ClearAttachment,
++    pub(crate) rects: [vk::ClearRect; 4],
++    pub(crate) count: usize,
++}
++
+ impl Pass {
++    /// The host window sink supplies the bounds of a draw that overwrites colour zero.
++    /// Ordinary guest encoders retain the contents their first attachment read observes.
++    pub(crate) fn prepare_color_overwrite(
++        &mut self,
++        descriptor: &RenderPassDescriptor,
++        draw: crate::ScissorRect,
++    ) -> Option<DisplayBorders> {
++        let [Some(color)] = self.colors.as_mut_slice() else {
++            return None;
++        };
++        if descriptor.render_target_width != 0
++            || descriptor.render_target_height != 0
++            || self.area != self.reach
++            || self.layers != 1
++            || self.samples != vk::SampleCountFlags::TYPE_1
++            || self.resolving
++            || self.depth.is_some()
++            || self.stencil.is_some()
++            || !self.planes.is_empty()
++            || color.ycbcr.is_some()
++            || color.texture.emulation() != FormatEmulation::Direct
++            || color.attachment.word.is_some()
++            || color.stand_in.is_some()
++        {
++            return None;
++        }
++        let [w, h] = self.area.map(i32::try_from);
++        let (w, h) = (w.ok()?, h.ok()?);
++        let x = i32::try_from(draw.x).ok()?;
++        let y = i32::try_from(draw.y).ok()?;
++        let right = x.checked_add(i32::try_from(draw.width).ok()?)?;
++        let bottom = y.checked_add(i32::try_from(draw.height).ok()?)?;
++        if right > w || bottom > h || right == x || bottom == y {
++            return None;
++        }
++        let load = descriptor.color_attachments[0].load_action;
++        if x == 0 && y == 0 && right == w && bottom == h {
++            if matches!(load, LoadAction::DontCare | LoadAction::Clear) {
++                color.load = vk::AttachmentLoadOp::DONT_CARE;
++            }
++            return None;
++        }
++        // A small image in a large drawable keeps the hardware load-op clear.
++        let area = u64::from(self.area[0]) * u64::from(self.area[1]);
++        if load != LoadAction::Clear || 2 * draw.width * draw.height < area {
++            return None;
++        }
++        let mut borders = DisplayBorders {
++            attachment: vk::ClearAttachment::default()
++                .aspect_mask(vk::ImageAspectFlags::COLOR)
++                .color_attachment(0)
++                .clear_value(color.clear),
++            rects: [vk::ClearRect::default(); 4],
++            count: 0,
++        };
++        for (left, top, width, height) in [
++            (0, 0, w, y),
++            (0, bottom, w, h - bottom),
++            (0, y, x, bottom - y),
++            (right, y, w - right, bottom - y),
++        ] {
++            if width > 0 && height > 0 {
++                borders.rects[borders.count] = vk::ClearRect::default()
++                    .rect(vk::Rect2D {
++                        offset: vk::Offset2D { x: left, y: top },
++                        extent: vk::Extent2D {
++                            width: width.unsigned_abs(),
++                            height: height.unsigned_abs(),
++                        },
++                    })
++                    .layer_count(1);
++                borders.count += 1;
++            }
++        }
++        color.load = vk::AttachmentLoadOp::DONT_CARE;
++        Some(borders)
++    }
++
+     /// Every attachment's image once, colors first: the stencil attachment's only where there is
+     /// no depth attachment, whose image it otherwise is.
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 8998511236484e466780b63b58b2f0d227229e33..ea10111c3c36c6912e4927a5848e1d47c1e34d6c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1018,12 +1018,32 @@ impl CommandBuffer {
+     pub fn render_command_encoder(
+         &self,
+         descriptor: &RenderPassDescriptor,
++    ) -> Result<RenderCommandEncoder, Error> {
++        self.render_encoder_with_coverage(descriptor, None)
++    }
++
++    /// Opens a host compositor pass whose first draw overwrites every pixel and component
++    /// inside `coverage` of colour 0, without blending, discards or destination reads.
++    /// The caller must discard a failed or incomplete frame. An ordinary Metal encoder
++    /// retains the zero initialization visible to a fragment's first attachment read.
++    pub fn render_command_encoder_overwriting_color(
++        &self,
++        descriptor: &RenderPassDescriptor,
++        coverage: ScissorRect,
++    ) -> Result<RenderCommandEncoder, Error> {
++        self.render_encoder_with_coverage(descriptor, Some(coverage))
++    }
++
++    fn render_encoder_with_coverage(
++        &self,
++        descriptor: &RenderPassDescriptor,
++        coverage: Option<ScissorRect>,
+     ) -> Result<RenderCommandEncoder, Error> {
+         let mut building = self.open_encoder()?;
+         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+-        match begin(&mut building, &core, descriptor) {
++        match begin(&mut building, &core, descriptor, coverage) {
+             Ok((pass, command, visibility)) => {
+                 let [width, height] = pass.area;
+                 let raster = Raster {
+@@ -1111,6 +1131,7 @@ fn begin(
+     building: &mut Building,
+     core: &Arc<Core>,
+     descriptor: &RenderPassDescriptor,
++    coverage: Option<ScissorRect>,
+ ) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
+     let mut pass = Pass::check(&building.device, descriptor)?;
+     // An `RGB8_420_2P` pass that renders less than the whole texture loads it first: its chroma
+@@ -1151,6 +1172,7 @@ fn begin(
+         .iter()
+         .flatten()
+         .any(|t| t.ycbcr.as_ref().is_some_and(|y| y.load));
++    let borders = coverage.and_then(|rect| pass.prepare_color_overwrite(descriptor, rect));
+     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+     if !core.feedback_loop {
+         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+@@ -1410,6 +1432,17 @@ fn begin(
+     // texture until it retires; each attachment, and each stand-in, is in the layout the pass
+     // names.
+     unsafe { pass.begin(device, command, false) };
++    if let Some(borders) = borders {
++        // SAFETY: the active pass has colour attachment zero and a single layer.
++        // Each nonempty border lies inside its render area. Clear it only on the first begin.
++        unsafe {
++            device.cmd_clear_attachments(
++                command,
++                std::slice::from_ref(&borders.attachment),
++                &borders.rects[..borders.count],
++            );
++        }
++    }
+     Ok((pass, command, visibility))
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 8cc5caac4bc3235db4e05a373578957978186b89..08f01b5061a95548ab31cf45a83c8b25938f4728 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4293,11 +4293,17 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+             let in_place = !looped && color.takes_input();
+             let counters = device.counters();
+-            for (case, drawn) in [("no draw before", false), ("one draw before", true)] {
++            for (case, drawn, load, first_pixel) in [
++                ("no draw before", false, crate::LoadAction::Clear, [51, 102, 153, 255]),
++                ("one draw before", true, crate::LoadAction::Clear, [0; 4]),
++                // Reuse the target that held the previous frame's blue pixels.
++                ("ordinary DontCare", false, crate::LoadAction::DontCare, [0; 4]),
++            ] {
+                 settled(&device);
+                 let before = counters.metrics();
+                 let command_buffer = queue.command_buffer().expect("a command buffer");
+                 let mut d = pass(&color, None);
++                d.color_attachments[0].load_action = load;
+                 d.color_attachments[0].clear_color = crate::ClearColor::new(0.2, 0.4, 0.6, 1.0);
+                 let mut encoder = (command_buffer.render_command_encoder(&d))
+                     .unwrap_or_else(|error| panic!("{name} {case}: {error}"));
+@@ -4343,7 +4349,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                     copies.0, copies.1
+                 );
+                 if !drawn {
+-                    let want = [51, 102, 153, 255].repeat((SIDE * SIDE) as usize);
++                    let want = first_pixel.repeat((SIDE * SIDE) as usize);
+                     assert_eq!(
+                         read(&color, 4),
+                         want,

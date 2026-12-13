@@ -20,12 +20,14 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
+#include "gpu_link.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -362,7 +364,7 @@ void xml(std::string& o, const Value& v) {
 // A small XML reader for matching dictionaries.
 class XmlParser {
  public:
-  explicit XmlParser(const std::string& s) : s_(s) {}
+  explicit XmlParser(std::string_view s) : s_(s) {}
   bool parse(Value* v) { skip(); return value(v); }
 
  private:
@@ -372,7 +374,7 @@ class XmlParser {
     if (p_ >= s_.size() || s_[p_] != '<') return false;
     size_t e = s_.find('>', p_);
     if (e == std::string::npos) return false;
-    std::string t = s_.substr(p_ + 1, e - p_ - 1);
+    std::string t(s_.substr(p_ + 1, e - p_ - 1));
     p_ = e + 1;
     *close = !t.empty() && t[0] == '/';
     *empty = !t.empty() && t.back() == '/';
@@ -384,7 +386,7 @@ class XmlParser {
   }
   std::string text() {
     size_t e = s_.find('<', p_);
-    std::string t = s_.substr(p_, e - p_);
+    std::string_view t = s_.substr(p_, e - p_);
     p_ = e;
     std::string r;
     for (size_t i = 0; i < t.size(); ++i) {
@@ -447,7 +449,7 @@ class XmlParser {
     v->s = t;
     return true;
   }
-  const std::string& s_;
+  std::string_view s_;
   size_t p_ = 0;
 };
 
@@ -866,7 +868,7 @@ void read_battery(Value& props) {
   flag("ExternalChargeCapable", external);
   flag("IsCharging", r.status == battery::kStatusCharging);
   flag("FullyCharged", r.status == battery::kStatusFull);
-  flag("AtCriticalLevel", r.percent <= 1);
+  flag("AtCriticalLevel", r.critical());
   number("CurrentCapacity", r.percent);
   // Android tells the charge left, not the battery's capacity: the full charge is what the
   // charge left and the percent make, and that is the design capacity too (the health the
@@ -1125,12 +1127,21 @@ class Reader {
     p_ += (n + 3) & ~3u;
     return s;
   }
-  std::vector<uint64_t> scalars() {
+  size_t remaining() const { return static_cast<size_t>(end_ - p_); }
+  bool method_inputs(std::vector<uint64_t>& scalars, std::string_view& bytes) {
+    if (remaining() < 4) return false;
     uint32_t n = u32();
-    std::vector<uint64_t> v(n);
-    if (n) memcpy(v.data(), p_, n * 8ull);
+    if (n > remaining() / 8) return false;
+    scalars.resize(n);
+    if (n) memcpy(scalars.data(), p_, n * 8ull);
     p_ += n * 8ull;
-    return v;
+    if (remaining() < 4) return false;
+    n = u32();
+    const uint64_t padded = (uint64_t{n} + 3) & ~uint64_t{3};
+    if (padded > remaining()) return false;
+    bytes = {reinterpret_cast<const char*>(p_), n};
+    p_ += padded;
+    return remaining() >= 40;  // two input u64s, two counts, two output u64s
   }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
@@ -1154,7 +1165,7 @@ class Reader {
   const uint8_t* end_;
 };
 
-bool parse_matching(const std::string& s, Value* m) {
+bool parse_matching(std::string_view s, Value* m) {
   if (!s.empty() && (static_cast<uint8_t>(s[0]) == 0xd3 || static_cast<uint8_t>(s[0]) == 0xd4))
     return BinParser(reinterpret_cast<const uint8_t*>(s.data()), s.size()).parse(m);
   return XmlParser(s).parse(m);
@@ -1229,18 +1240,15 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
-// `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
-// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
-void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0) {
-  if (copied) *copied = false;
+// Pin and validate a new surface before submitting it to the display. The previous
+// scanout stays readable until the GPU has finished waiting for the incoming frame.
+bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture& picture) {
   if (surface_id != g_front.id) {
     iosurface::Props lay;
     void* base = nullptr;
     if (!iosurface::hold(surface_id, &lay, &base)) {
       ILOG(kMissing, "framebuffer: swap %u names surface %u, which does not exist", swap_id, surface_id);
-      return;
+      return false;
     }
     uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
     const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
@@ -1260,23 +1268,32 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
            static_cast<unsigned long long>(lay.bytes_per_row), lay.plane_count,
            lay.element_width, lay.element_height, static_cast<unsigned long long>(lay.alloc_size));
       iosurface::unhold(surface_id);
-      return;
+      return false;
     }
+    picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  }
+  return true;
+}
+
+void publish_picture(uint32_t surface_id, const hostlink::Picture& picture, bool on_host) {
+  if (picture.pixels) {
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+      g_front.picture = picture;
     }
     if (old) iosurface::unhold(old);
   }
   hostlink::set_scanout(front_lock, front_unlock);
-  // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-  const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
-  const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
+}
+
+void present(uint32_t swap_id, uint32_t surface_id) {
+  hostlink::Picture picture{};
+  if (prepare_picture(swap_id, surface_id, picture)) publish_picture(surface_id, picture, false);
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1288,10 +1305,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
 // first swap named). A phone's framebuffer driver does both in the kernel. Here a thread of
 // the process that swaps does, in the swaps' order, so SwapEnd returns at once as the
 // driver's does; the events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
-struct SwapEvent {
-  uint64_t name;  // the event's port's
-  uint64_t value;
-};
+using SwapEvent = gpu::FrameEvent;
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
@@ -1335,9 +1349,9 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
                          (unsigned long long)(now - queued_ms));
   last_queued = queued_ms, last_shown = now;
   if (now - since < 1000) return;
-  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu);%s",
+  logf("frames: %llu swaps in %llu ms; behind others %llu ms, for the picture %llu ms each (longest %llu); last swap at %llu monotonic ms;%s",
        (unsigned long long)shown, (unsigned long long)(now - since), (unsigned long long)(queued / shown),
-       (unsigned long long)(waited / shown), (unsigned long long)longest, each);
+       (unsigned long long)(waited / shown), (unsigned long long)longest, (unsigned long long)queued_ms, each);
   each_len = 0, each[0] = 0;
   since = now, shown = queued = waited = longest = 0;
 }
@@ -1371,12 +1385,39 @@ void* show_swaps(void*) {
       continue;
     }
     const uint64_t taken_ms = frames_now_ms();
-    for (const SwapEvent& e : swap.waits)
-      if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
-        ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
-             (unsigned long long)e.name, (unsigned long long)e.value);
-    bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    hostlink::Picture picture{};
+    const bool valid = swap.surface && prepare_picture(swap.id, swap.surface, picture);
+    const uint64_t period = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+    bool copied = false, on_host = false;
+    if (valid && shown.empty() && swap.waits.size() <= 1 && swap.signals.size() <= 1 && gpu::can_submit_frame()) {
+      const SwapEvent wait = swap.waits.empty() ? SwapEvent{} : swap.waits.front();
+      const SwapEvent release = swap.signals.empty() ? SwapEvent{} : swap.signals.front();
+      uint64_t result = 0;
+      if (!gpu::submit_frame(swap.surface, swap.queued_ns, period, wait, release, &result)) {
+        // The host may have accepted the frame before the reply was lost. Do not
+        // scan its pages on the CPU, replay the present, or signal reuse early.
+        if (picture.pixels) iosurface::unhold(swap.surface);
+        shown = std::move(swap.signals);
+        continue;
+      }
+      if (result & gpulink::kFrameWaitFailed) {
+        // The host never submitted this surface. Keep scanning out the last good frame.
+        if (picture.pixels) iosurface::unhold(swap.surface);
+        for (const SwapEvent& e : swap.signals) gpu::event_signal(e.name, e.value);
+        ILOG(kMissing, "framebuffer: dropped swap %u after its acquire wait failed", swap.id);
+        continue;
+      }
+      on_host = result & gpulink::kFrameShown;
+      copied = result & gpulink::kFrameCopied;
+      if (result & gpulink::kFrameReleased) swap.signals.clear();
+    } else {
+      for (const SwapEvent& e : swap.waits)
+        if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
+          ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
+               (unsigned long long)e.name, (unsigned long long)e.value);
+      if (valid) on_host = gpu::present_surface(swap.surface, &copied, swap.queued_ns, period);
+    }
+    if (valid) publish_picture(swap.surface, picture, on_host);
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1529,8 +1570,7 @@ uint64_t now_ns() {
 // when it happened (0, or a time that cannot be one: now). Never before floor, the one
 // given last to the same queue, which it becomes: a queue's times do not go back, while
 // each sensor's are its own. Lock held.
-uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
-  uint64_t at = commpage::absolute_time();
+uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns, uint64_t at = commpage::absolute_time()) {
   if (host_ns) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1571,8 +1611,8 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
 // reader is only told when the queue goes from empty to not, so an event queued before then
 // would leave every later one unread.
-void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
+bool hid_enqueue(HidService& d, const void* data, uint32_t size) {
+  if (!d.queue || !d.notify_port) return false;
   uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
@@ -1588,14 +1628,14 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
       memcpy(entries + 4, data, size);
       new_tail = entry;
     } else {
-      return;  // full: the event is lost
+      return false;  // full: the event is lost
     }
   } else if (head - tail > entry) {
     memcpy(entries + tail, &size, 4);
     memcpy(entries + tail + 4, data, size);
     new_tail = tail + entry;
   } else {
-    return;
+    return false;
   }
   __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
   if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
@@ -1603,6 +1643,7 @@ void hid_enqueue(HidService& d, const void* data, uint32_t size) {
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
     ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
+  return true;
 }
 
 struct HidEventHeader {
@@ -1640,6 +1681,44 @@ static_assert(sizeof(HidPointerEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
+// One diagnostic per contact. Keep the Android event timestamps so a replay can identify
+// this exact gesture. Ages end when the enqueue and any notification have returned.
+void note_touch_delivery(uint32_t finger, uint32_t phase, uint64_t stamp, bool queued) {
+  struct Contact {
+    uint64_t down, period, maximum;
+    double total;
+    unsigned moves, timed, late, rejected;
+    bool active;
+  };
+  static Contact contacts[5]{};
+  Contact& c = contacts[finger];  // g_hid_lock held
+  if (phase == 0) {
+    c = {};
+    c.active = true;
+    c.down = stamp;
+    if (hostlink::g_refresh_hz > 0) c.period = 1000000000ull / hostlink::g_refresh_hz;
+  }
+  if (!c.active) return;
+  if (!queued) ++c.rejected;
+  if (phase == 1) {
+    ++c.moves;
+    const uint64_t now = now_ns();
+    if (queued && stamp && stamp <= now) {
+      const uint64_t age = now - stamp;
+      ++c.timed;
+      c.total += age;
+      c.maximum = std::max(c.maximum, age);
+      if (c.period && age > c.period) ++c.late;
+    }
+  } else if (phase >= 2) {
+    logf("touch delivery: down_ns %llu end_ns %llu phase %u moves %u timed %u rejected %u "
+         "period_ns %llu late %u mean_us %.3f max_us %.3f",
+         (unsigned long long)c.down, (unsigned long long)stamp, phase, c.moves, c.timed, c.rejected,
+         (unsigned long long)c.period, c.late, c.timed ? c.total / (c.timed * 1000.0) : 0.0, c.maximum / 1000.0);
+    c.active = false;
+  }
+}
+
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
@@ -1673,7 +1752,7 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   Element q[6] = {};
   HidEventHeader head{};
   const uint64_t arrived = commpage::absolute_time();
-  head.timestamp = mach_time_of(d.input_time, time_ns);
+  head.timestamp = mach_time_of(d.input_time, time_ns, arrived);
   if (phase == 1 && log_on(Log::kFrames)) touches_note(arrived, head.timestamp);
   head.sender = g_nodes[d.node].id;
   head.options = kHidOptAbsolute | (any ? kOptRange | kOptTouch : 0);
@@ -1712,7 +1791,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   q[0].h = head;
   q[0].e = hand;
   for (uint32_t k = 0; k < n; ++k) q[k].h.event_count = n;
-  hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  bool queued = hid_enqueue(d, q, n * static_cast<uint32_t>(sizeof(Element)));
+  if (log_on(Log::kFrames)) note_touch_delivery(finger, phase, time_ns, queued);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -1770,7 +1850,7 @@ struct HidMotionEventData {  // IOHIDMotionEventData, 40 bytes (tests/guest/hidm
 static_assert(sizeof(HidMotionEventData) == 40);
 
 // A sample of a motion sensor: type 13 accelerometer (g), 20 gyro (degrees a second: CoreMotion
-// gives its clients radians), 21 compass (µT); x, y, z on the device's axes as iOS has them.
+// gives its clients radians), 21 compass (碌T); x, y, z on the device's axes as iOS has them.
 void motion_from_host(HidService& d, uint32_t type, double x, double y, double z, uint64_t time_ns) {
   static uint32_t sequence;
   struct {
@@ -2149,7 +2229,7 @@ void* deliver_buttons(void*) {
 }
 
 int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
-                      const std::string& input) {
+                      std::string_view input) {
   switch (selector) {
     case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
       constexpr uint8_t descriptor[] = {
@@ -2189,7 +2269,7 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
-bool surface_props(const std::string& ser, iosurface::Props* p) {
+bool surface_props(std::string_view ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
   *p = {};
@@ -2718,15 +2798,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (async) {
         // (wake_port, reference[*:8], ...): the completion would go to wake_port with
         // the reference; nothing here completes later, so both are dropped.
+        if (rd.remaining() < 4) { out.ret = kIOReturnBadArgument; return true; }
         uint32_t nref = rd.u32();
-        for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+        if (nref > 8 || nref > rd.remaining() / 8) { out.ret = kIOReturnBadArgument; return true; }
+        for (uint32_t k = 0; k < nref; ++k) rd.u64();
       }
+      if (rd.remaining() < 4) { out.ret = kIOReturnBadArgument; return true; }
       uint32_t selector = rd.u32();
-      std::vector<uint64_t> scalars = rd.scalars();
-      std::string inband = rd.inband();
+      std::vector<uint64_t> scalars;
+      std::string_view inband;
+      if (!rd.method_inputs(scalars, inband)) { out.ret = kIOReturnBadArgument; return true; }
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
-      if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
-        inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+      std::string snapshot;
+      if (ool_in && ool_in_size && ool_in_size <= (64u << 20)) {
+        if (!vm::range_in_guest(ool_in, ool_in_size)) { out.ret = kIOReturnBadArgument; return true; }
+        snapshot.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+        inband = snapshot;
+      }
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -2766,7 +2854,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
-      std::vector<uint8_t> obytes(inband_out);
+      const bool accelerator = conforms(g_nodes[cn.node], gpu::kServiceClass);
+      std::vector<uint8_t> obytes(accelerator ? 0 : inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
@@ -2792,26 +2881,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
           }
         }
-      } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
-        std::vector<uint8_t> so;
+      } else if (accelerator) {
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+                                oscal, obytes);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
           return true;
         }
         if (ool_addr && ool_out) {
-          if (so.size() > ool_out || !vm::range_in_guest(ool_addr, so.size())) {
+          if (obytes.size() > ool_out || !vm::range_in_guest(ool_addr, obytes.size())) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
-          ool_written = so.size();
+          if (!obytes.empty()) memcpy(reinterpret_cast<void*>(ool_addr), obytes.data(), obytes.size());
+          ool_written = obytes.size();
           inband_out = 0;
         } else {
-          obytes = so;
-          inband_out = static_cast<uint32_t>(so.size());
+          inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
@@ -2830,8 +2917,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         if (so.size() > inband_out) so.resize(inband_out);
         if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
-          obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
+          obytes = std::move(so);
         }
       } else if (cls == "IOMobileFramebufferShim") {
         // The panel geometry (CLI --panel override or identity::get()). Everything else answers
@@ -2858,6 +2945,21 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
+          if (log_on(Log::kSwapClock)) {
+            // Layout observed by matching SwapSetTimestamps tags 1..5 with the
+            // corresponding SwapEnd on iPhone14,7. The fields are Mach ticks.
+            uint64_t tags[5];
+            uint32_t id;
+            memcpy(tags, inband.data(), sizeof tags);
+            memcpy(&id, inband.data() + 0x98, sizeof id);
+            const uint64_t before = frames_now_ns();
+            const uint64_t guest = commpage::absolute_time();
+            const uint64_t after = frames_now_ns();
+            logf("swap clock: id %u host_ns %llu %llu mach %llu tags %llu %llu %llu %llu %llu",
+                 id, (unsigned long long)before, (unsigned long long)after, (unsigned long long)guest,
+                 (unsigned long long)tags[0], (unsigned long long)tags[1], (unsigned long long)tags[2],
+                 (unsigned long long)tags[3], (unsigned long long)tags[4]);
+          }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];

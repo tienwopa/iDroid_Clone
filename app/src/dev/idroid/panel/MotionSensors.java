@@ -121,6 +121,7 @@ final class MotionSensors implements SensorEventListener {
     private final float[] lastRate = new float[3], lastAcceleration = new float[3];
     private long rateTime, accelerationTime;
     private final float[] quaternion = new float[4];
+    private final float[] motionSample = new float[10];
     private final SensorEventListener motion = new SensorEventListener() {
         @Override
         public void onSensorChanged(SensorEvent e) {
@@ -136,13 +137,17 @@ final class MotionSensors implements SensorEventListener {
                 return;
             }
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
-            float[] m = new float[10];
+            float[] m = motionSample;
             m[0] = quaternion[1];
             m[1] = quaternion[2];
             m[2] = quaternion[3];
             m[3] = quaternion[0];
-            if (Math.abs(e.timestamp - rateTime) < 100_000_000L) System.arraycopy(lastRate, 0, m, 4, 3);
-            if (Math.abs(e.timestamp - accelerationTime) < 100_000_000L) System.arraycopy(lastAcceleration, 0, m, 7, 3);
+            boolean hasRate = Math.abs(e.timestamp - rateTime) < 100_000_000L;
+            boolean hasAcceleration = Math.abs(e.timestamp - accelerationTime) < 100_000_000L;
+            for (int i = 0; i < 3; ++i) {
+                m[4 + i] = hasRate ? lastRate[i] : 0;
+                m[7 + i] = hasAcceleration ? lastAcceleration[i] : 0;
+            }
             link.deviceMotion(e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime()), m);
         }
 

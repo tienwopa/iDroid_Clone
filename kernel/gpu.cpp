@@ -188,6 +188,7 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 
 // The host's socket, "" for none. Set before the first fork.
 std::string g_host;
+bool g_submit_frame = false;
 
 // Connections of no client's, for the calls any thread makes (a surface's lock): one a call in
 // flight, kept for the next. A fork's child has none of its parent's.
@@ -222,55 +223,6 @@ int dial() {
     return -1;
   }
   return fd;
-}
-
-// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
-// carries in *passed.
-bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
-              std::vector<uint8_t>& bytes, int* passed = nullptr) {
-  iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
-                  {const_cast<void*>(struct_in), rq.struct_in_size}};
-  msghdr msg{};
-  msg.msg_iov = out;
-  msg.msg_iovlen = rq.struct_in_size ? 2 : 1;
-  ssize_t n;
-  do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
-  while (n < 0 && errno == EINTR);
-  if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-  const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
-  alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
-  std::vector<uint8_t> large_buf;
-  uint8_t* recv_buf = small_buf;
-  size_t recv_cap = sizeof small_buf;
-  if (!small_reply) {
-    large_buf.resize(sizeof rp + gpulink::kStructMax);
-    recv_buf = large_buf.data();
-    recv_cap = large_buf.size();
-  }
-  iovec in = {recv_buf, recv_cap};
-  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
-  msghdr reply{};
-  reply.msg_iov = &in;
-  reply.msg_iovlen = 1;
-  reply.msg_control = control;
-  reply.msg_controllen = sizeof control;
-  do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
-  while (n < 0 && errno == EINTR);
-  int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
-  if (ok) {
-    memcpy(&rp, recv_buf, sizeof rp);
-    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
-  }
-  if (ok) {
-    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
-    else bytes.clear();
-  }
-  if (ok && passed) *passed = got;
-  else if (got >= 0) ::close(got);
-  return ok;
 }
 
 // A connection of this process's client for one call, the client opened at the first.
@@ -375,7 +327,7 @@ void tell_gone_ports() {
   ::close(fd);
 }
 
-int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
+int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, std::string_view struct_in,
                     uint64_t struct_out_max, std::vector<uint64_t>& out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod) {
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
@@ -488,6 +440,7 @@ bool use_host(const char* socket_path) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  g_submit_frame = ok && rp.scalars_out && (rp.out[0] & gpulink::kCanSubmitFrame);
   ::close(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
@@ -582,7 +535,7 @@ void reset_after_fork() {
 }
 
 int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
-               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
+               std::string_view struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
                std::vector<uint8_t>& struct_out) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
@@ -772,6 +725,14 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 }
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
+
+bool can_submit_frame() { return g_submit_frame; }
+
+bool submit_frame(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                  FrameEvent wait, FrameEvent release, uint64_t* result) {
+  return display_call(gpulink::kSubmitFrame, {surface, since_ns, period_ns, wait.name, wait.value,
+                                              release.name, release.value}, result) == 0;
+}
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;

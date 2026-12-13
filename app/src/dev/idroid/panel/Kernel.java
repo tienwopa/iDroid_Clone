@@ -96,7 +96,7 @@ final class Kernel {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
-        java.util.List<String> gpu = Gpu.start(c, home, display);
+        java.util.List<String> gpu = Gpu.start(c, home, display, extra);
         cmd.addAll(gpu);
         if (device.ios() && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=

@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 16:28:04 +0800
+Subject: [PATCH] Runtime: reuse physical image capabilities by complete query
+ inputs
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/src/device.rs  | 105 ++++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs |  37 +++-----
+ 2 files changed, 115 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 1bea6d6f430a1242421ba82520e7ef90ef9856a0..b7d3dba6ee3e168cdeb6a7d48d9ed54f662eb9ae 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -450,6 +450,9 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// Image capabilities of this physical device, including any view formats the query allows.
++    image_formats: Mutex<HashMap<ImageQuery, Option<vk::ImageFormatProperties>>>,
++    format_tilings: Mutex<HashMap<vk::Format, (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2)>>,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -604,6 +607,60 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++#[derive(Clone, Copy, Hash, PartialEq, Eq)]
++struct ImageQuery {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    views: [vk::Format; 8],
++    view_count: u8,
++}
++
++impl ImageQuery {
++    fn key(info: &vk::PhysicalDeviceImageFormatInfo2<'_>, views: &[vk::Format]) -> Option<Self> {
++        let mut allowed = [vk::Format::UNDEFINED; 8];
++        if !info.p_next.is_null() {
++            return None;
++        }
++        allowed.get_mut(..views.len())?.copy_from_slice(views);
++        Some(Self {
++            format: info.format,
++            ty: info.ty,
++            tiling: info.tiling,
++            usage: info.usage,
++            flags: info.flags,
++            views: allowed,
++            view_count: views.len() as u8,
++        })
++    }
++}
++
++#[cfg(test)]
++mod image_query_tests {
++    use super::*;
++
++    #[test]
++    fn equal_image_inputs_share_a_key_and_extension_chains_bypass_it() {
++        let info = vk::PhysicalDeviceImageFormatInfo2::default()
++            .format(vk::Format::R8G8B8A8_UNORM)
++            .ty(vk::ImageType::TYPE_2D)
++            .tiling(vk::ImageTiling::OPTIMAL)
++            .usage(vk::ImageUsageFlags::SAMPLED);
++        let views = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
++        let first = ImageQuery::key(&info, &views);
++        assert!(first.is_some());
++        assert!(first == ImageQuery::key(&info, &views.to_vec()));
++        assert!(first != ImageQuery::key(&info, &views[..1]));
++        assert!(first != ImageQuery::key(&info.usage(vk::ImageUsageFlags::STORAGE), &views));
++        assert!(first != ImageQuery::key(&info, &[views[1], views[0]]));
++        assert!(ImageQuery::key(&info, &[views[0]; 9]).is_none());
++        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default();
++        assert!(ImageQuery::key(&info.push_next(&mut external), &views).is_none());
++    }
++}
++
+ impl Device {
+     /// `MTLCreateSystemDefaultDevice`, for the physical device the consumer chose.
+     ///
+@@ -1103,6 +1160,8 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_formats: Mutex::new(HashMap::new()),
++            format_tilings: Mutex::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -2028,6 +2087,14 @@ impl Core {
+     pub(crate) fn image_format_properties(
+         &self,
+         info: &vk::PhysicalDeviceImageFormatInfo2<'_>,
++    ) -> Option<vk::ImageFormatProperties> {
++        self.image_format_with_views(info, &[])
++    }
++
++    pub(crate) fn image_format_with_views(
++        &self,
++        info: &vk::PhysicalDeviceImageFormatInfo2<'_>,
++        views: &[vk::Format],
+     ) -> Option<vk::ImageFormatProperties> {
+         // The device tests' stand-in for a device that refuses an image of extended usage the
+         // colour attachment usage its own format lacks (`extended_attachment_refused`).
+@@ -2040,15 +2107,38 @@ impl Core {
+         {
+             return None;
+         }
++        let cache_key = ImageQuery::key(info, views);
++        if let Some(key) = cache_key {
++            if let Some(&answer) = lock(&self.image_formats).get(&key) {
++                return answer;
++            }
++        }
++        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(views);
++        let mut query = *info;
++        if !views.is_empty() {
++            query = query.push_next(&mut list);
++        }
+         let mut properties = vk::ImageFormatProperties2::default();
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
++        let result = unsafe {
+             self.instance
+                 .vk()
+-                .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
++                .get_physical_device_image_format_properties2(self.physical, &query, &mut properties)
++        };
++        let answer = match result {
++            Ok(()) => Some(properties.image_format_properties),
++            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => None,
++            Err(_) => return None,
++        };
++        if let Some(key) = cache_key {
++            let mut formats = lock(&self.image_formats);
++            // Bound combinations of guest texture flags and usage. Overflow changes only lookup cost.
++            if formats.len() >= 1024 {
++                formats.clear();
++            }
++            formats.insert(key, answer);
+         }
+-        .ok()
+-        .map(|()| properties.image_format_properties)
++        answer
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
+@@ -2056,6 +2146,9 @@ impl Core {
+         &self,
+         format: vk::Format,
+     ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
++        if let Some(&features) = lock(&self.format_tilings).get(&format) {
++            return features;
++        }
+         let mut three = vk::FormatProperties3::default();
+         let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+@@ -2066,7 +2159,9 @@ impl Core {
+                 &mut properties,
+             )
+         };
+-        (three.linear_tiling_features, three.optimal_tiling_features)
++        let features = (three.linear_tiling_features, three.optimal_tiling_features);
++        lock(&self.format_tilings).insert(format, features);
++        features
+     }
+ 
+     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 012f66fa7447d233dd64c376317be9bf3a60f136..92410bca8796cf6a99beb4eefa0f0af6ba5bff06 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2904,17 +2904,13 @@ impl Plan {
+     /// query of an optimal image of the plan's format, flags and view formats, with the shadow's
+     /// usage.
+     fn shadow_offered(&self, core: &Core, shape: &Shape) -> bool {
+-        let mut list = self.format_list();
+-        let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
++        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+             .format(self.image_format())
+             .ty(shape.image_type)
+             .tiling(vk::ImageTiling::OPTIMAL)
+             .usage(SHADOW_USAGE)
+             .flags(self.flags(shape));
+-        if !self.view_formats.is_empty() {
+-            info = info.push_next(&mut list);
+-        }
+-        core.image_format_properties(&info).is_some()
++        core.image_format_with_views(&info, &self.view_formats).is_some()
+     }
+ 
+     /// The plan of the image's shadow (`crate::shadow`): its format, samples and aspects, with
+@@ -3479,21 +3475,21 @@ fn linear_extent(
+     {
+         return None;
+     }
+-    let mut list = plan.format_list();
+     let mut linear = vk::PhysicalDeviceImageFormatInfo2::default()
+         .format(plan.image_format())
+         .ty(shape.image_type)
+         .tiling(vk::ImageTiling::LINEAR)
+         .usage(plan.linear_usage())
+         .flags(plan.flags(shape));
+-    if !plan.view_formats.is_empty() {
+-        linear = linear.push_next(&mut list);
+-    }
+     let Some(handle) = handle else {
+         return core
+-            .image_format_properties(&linear)
++            .image_format_with_views(&linear, &plan.view_formats)
+             .map(|properties| properties.max_extent);
+     };
++    let mut list = plan.format_list();
++    if !plan.view_formats.is_empty() {
++        linear = linear.push_next(&mut list);
++    }
+     let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+     let linear = linear.push_next(&mut external);
+     let mut answer = vk::ExternalImageFormatProperties::default();
+@@ -3878,17 +3874,14 @@ fn planned(
+         true => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+         false => vk::ImageUsageFlags::empty(),
+     };
+-    let mut list = plan.format_list();
+     let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+         .format(plan.image_format())
+         .ty(shape.image_type)
+         .tiling(vk::ImageTiling::OPTIMAL)
+         .usage(image_usage | resolve_usage)
+         .flags(plan.flags(shape) | cube_flag(cube));
+-    if !plan.view_formats.is_empty() {
+-        info = info.push_next(&mut list);
+-    }
+-    let mut properties = core.image_format_properties(&info);
++    let properties_of = |info| core.image_format_with_views(&info, &plan.view_formats);
++    let mut properties = properties_of(info);
+     // Where the query does not make the image with the attachment usage at the texture's
+     // samples, extent and layers, it is made without it, and a pass does not resolve into it.
+     let fits = |properties: &Option<vk::ImageFormatProperties>| {
+@@ -3902,14 +3895,14 @@ fn planned(
+     if resolves && !fits(&properties) {
+         resolves = false;
+         info = info.usage(image_usage);
+-        properties = core.image_format_properties(&info);
++        properties = properties_of(info);
+     }
+     // A square 2D array whose format the device does not make cube-compatible is made without
+     // the flag, and a cube view of it is `TextureViewKind::CubeOfArray`.
+     if properties.is_none() && cube {
+         cube = false;
+         info = info.flags(plan.flags(shape));
+-        properties = core.image_format_properties(&info);
++        properties = properties_of(info);
+     }
+     // Whether the query makes the image at the texture's sample count. The query intersects the
+     // counts of each usage, and the sampled usage's can be fewer than the attachment's (a
+@@ -3923,15 +3916,15 @@ fn planned(
+     if attachment_reads && !takes(&properties) {
+         attachment_reads = false;
+         image_usage = plan.usage;
+-        properties = core.image_format_properties(&info.usage(image_usage));
++        properties = properties_of(info.usage(image_usage));
+     }
+     // Likewise a format the device makes no shadow of at its sample count: a target shaders do
+     // not read is then made without the sampled usage.
+     if properties.is_some() && attachment_reads && !looped {
+-        attachment_reads = takes(&core.image_format_properties(&info.usage(SHADOW_USAGE)));
++        attachment_reads = takes(&properties_of(info.usage(SHADOW_USAGE)));
+         if !attachment_reads && image_usage != plan.usage {
+             image_usage = plan.usage;
+-            properties = core.image_format_properties(&info.usage(image_usage));
++            properties = properties_of(info.usage(image_usage));
+         }
+     }
+     // Without the loop, a pass whose colours are each their own input renders through a render
+@@ -3946,7 +3939,7 @@ fn planned(
+         && plan.aspects == vk::ImageAspectFlags::COLOR
+         && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+         && plan.supported.contains(input)
+-        && takes(&core.image_format_properties(&info.usage(image_usage | input)));
++        && takes(&properties_of(info.usage(image_usage | input)));
+     if inputs {
+         image_usage |= input;
+         if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {

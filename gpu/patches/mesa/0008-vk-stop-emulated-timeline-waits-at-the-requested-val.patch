@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:27:31 +0800
+Subject: [PATCH] vk: stop emulated timeline waits at the requested value
+
+Only probe points that can affect this wait. Reuse the zero-time result of the oldest pending fence. Preserve the held reference and unlocked wait for blocking callers.
+
+Generated-by: LLM
+
+Upstream-Status: Pending
+Signed-off-by: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+---
+ src/vulkan/runtime/vk_sync_timeline.c | 30 ++++++++++++++-------------
+ 1 file changed, 16 insertions(+), 14 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 220f941940a4aa14ac55fe0a1a711a76324a1800..71188c3bf3996127d995c8f22f029c28f6a5fde6 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -567,24 +567,26 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
+    if (wait_flags & VK_SYNC_WAIT_PENDING)
+       return VK_SUCCESS;
+ 
+-   VkResult result = vk_sync_timeline_gc_locked(device, state, false);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+    while (state->highest_past < wait_value) {
+       struct vk_sync_timeline_point *point = vk_sync_timeline_first_point(state);
++      VkResult result = VK_TIMEOUT;
+ 
+-      /* Drop the lock while we wait. */
+-      vk_sync_timeline_ref_point_locked(point);
+-      mtx_unlock(&state->mutex);
+-
+-      result = vk_sync_wait(device, &point->sync, 0,
+-                            VK_SYNC_WAIT_COMPLETE,
+-                            abs_timeout_ns);
++      /* A zero-time wait may inspect a referenced point under the mutex, as
++       * the counter query does. A blocking waiter first tries to retire an
++       * unshared point without dropping the lock. Stop at the requested
++       * value: a later point cannot affect the answer.
++       */
++      if (abs_timeout_ns == 0 || point->refcount == 1)
++         result = vk_sync_wait(device, &point->sync, 0, VK_SYNC_WAIT_COMPLETE, 0);
+ 
+-      /* Pick the mutex back up */
+-      mtx_lock(&state->mutex);
+-      vk_sync_timeline_unref_point_locked(device, state, point);
++      if (result == VK_TIMEOUT && abs_timeout_ns != 0) {
++         vk_sync_timeline_ref_point_locked(point);
++         mtx_unlock(&state->mutex);
++         result = vk_sync_wait(device, &point->sync, 0,
++                               VK_SYNC_WAIT_COMPLETE, abs_timeout_ns);
++         mtx_lock(&state->mutex);
++         vk_sync_timeline_unref_point_locked(device, state, point);
++      }
+ 
+       /* This covers both VK_TIMEOUT and VK_ERROR_DEVICE_LOST */
+       if (result != VK_SUCCESS)

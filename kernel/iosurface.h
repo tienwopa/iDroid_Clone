@@ -11,7 +11,7 @@
 // where that copy reaches the pixels.
 #pragma once
 #include <cstdint>
-#include <string>
+#include <string_view>
 #include <vector>
 
 namespace idroid::iosurface {
@@ -38,13 +38,16 @@ bool layout(Props& p);
 void init();
 // Forgets this process's mappings (exec: the address space is gone).
 void reset();
-// In a fork's child: a lock a thread of the parent's held is not held here.
+// Keep the process's mapping index and its VM mappings consistent across fork.
+void before_fork();
+void after_fork(bool child);
+// Reset the child image's diagnostic counters.
 void reset_after_fork();
 void port_gone(uint32_t id);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
-int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
+int32_t method(uint32_t selector, const std::vector<uint64_t>& in, std::string_view struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out);
 
 // iokit_user_client_trap on IOSurfaceRoot: index and its arguments. Returns an IOReturn.

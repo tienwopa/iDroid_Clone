@@ -76,6 +76,14 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();
 
+// The mapped region containing or following an address, excluding guest reservations.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool next_guest_region(uint64_t address, Region* region);
+
 // Returns the logical guest protection for `addr` (restoring PROT_WRITE if `addr` is
 // temporarily write-protected for CoW). O(1) fast exit when no CoW mappings exist.
 int logical_prot(uint64_t addr, int host_prot);

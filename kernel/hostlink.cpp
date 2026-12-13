@@ -87,34 +87,31 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
-  }
-  return true;
-}
-
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
-  size_t have = 0;
+  uint8_t bytes[1024];
+  size_t head = 0, end = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
   while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
-    uint32_t magic, w[4];
-    memcpy(&magic, pkt, 4);
+    const uint8_t* pkt = bytes + head;
+    uint32_t magic = 0;
+    if (end - head >= 4) memcpy(&magic, pkt, 4);
+    const size_t packet_size = magic == kDeviceMotionMagic ? 48 : 20;
+    if (end - head < packet_size) {
+      end -= head;
+      if (end) memmove(bytes, pkt, end);
+      head = 0;
+      ssize_t n;
+      do n = recv(fd, bytes + end, sizeof bytes - end, 0);
+      while (n < 0 && errno == EINTR);
+      if (n <= 0) break;
+      end += static_cast<size_t>(n);
+      continue;
+    }
+    head += packet_size;
+    uint32_t w[4];
     memcpy(w, pkt + 4, 16);
     Input in{};
     in.source = fd;
@@ -136,11 +133,8 @@ void* touch_main(void* arg) {
       memcpy(&in.z, &w[3], 4);
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
-      uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
       in.kind = Input::kDeviceMotion;
-      memcpy(in.motion, w, 16);
-      memcpy(in.motion + 4, rest, 24);
+      memcpy(in.motion, pkt + 4, 40);
       in.time_ns = at;
     } else if (magic == kKeyMagic) {
       in.kind = Input::kKey;
@@ -370,6 +364,20 @@ void* listen_main(void*) {
 // ---- the battery ----
 
 constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagicV2 = 0x32424449;  // 'IDB2'
+static_assert(sizeof(battery::Report) == 40 && offsetof(battery::Report, capacity_level) == 36);
+
+bool read_battery_bytes(int fd, void* data, size_t size) {
+  auto* p = static_cast<uint8_t*>(data);
+  while (size) {
+    ssize_t n = recv(fd, p, size, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += n;
+    size -= static_cast<size_t>(n);
+  }
+  return true;
+}
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -409,20 +417,14 @@ void* battery_main(void*) {
     ucred peer{};
     socklen_t len = sizeof peer;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == uid) {
-      uint8_t record[4 + sizeof(battery::Report)];
-      size_t have = 0;
-      while (true) {
-        ssize_t r = recv(fd, record + have, sizeof record - have, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        have += static_cast<size_t>(r);
-        if (have < sizeof record) continue;
-        have = 0;
-        uint32_t magic;
-        memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
+      const uint8_t version = 2;
+      write_all(fd, &version, 1);
+      uint32_t magic;
+      while (read_battery_bytes(fd, &magic, sizeof magic)) {
+        if (magic != kBatteryMagic && magic != kBatteryMagicV2) break;
+        battery::Report reading{};
+        size_t size = magic == kBatteryMagic ? offsetof(battery::Report, capacity_level) : sizeof reading;
+        if (!read_battery_bytes(fd, &reading, size)) break;
         if (valid_battery_report(reading)) battery::report(reading);
       }
     }

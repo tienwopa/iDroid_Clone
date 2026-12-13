@@ -70,12 +70,19 @@ if [ -f build/gpu/host/bin/gpu-host ] && { [ -d build/gpu/bundle/reims-graphics.
   fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so $GPU_ASSETS)
-  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
-  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
+  # Bundle Turnip, the loader hooks and their licenses for the A840 profile and for
+  # devices whose system driver misses the rendering floor.
   if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
     cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
     DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
     (cd "$O" && zip -q base.apk $DRIVER_LIBS)
+    # TURNIP= may supply a stock ICD. Select the profile only if this exact
+    # binary includes the A840 device path and its startup signature.
+    if LC_ALL=C grep -aFq 'iDroid A840 compositor profile active' "$O/lib/arm64-v8a/libvulkan_freedreno.so"; then
+      mkdir -p "$O/assets/gpu-profiles"
+      touch "$O/assets/gpu-profiles/a840"
+      (cd "$O" && zip -q base.apk assets/gpu-profiles/a840)
+    fi
   else
     echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
   fi

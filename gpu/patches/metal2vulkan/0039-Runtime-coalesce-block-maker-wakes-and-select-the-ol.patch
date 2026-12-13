@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 15:44:31 +0800
+Subject: [PATCH] Runtime: coalesce block-maker wakes and select the oldest
+ idle allocation in place
+
+Keep a pool change visible while the maker drops its lock to check GPU progress. Suballocations in a live unit and releases queued behind a held front need no new inspection.
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 79 +++++++++++++++--------
+ 1 file changed, 51 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 02bb491b6014879c14be44ddddca8f225926d1af..f67572e0742be1dffbbd33fe38b33d8342e692f6 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -915,6 +915,8 @@ struct State {
+     asked: [bool; INTERNALS],
+     /// The internal the block-maker thread took up and is making ([`run`]).
+     making: Option<Internal>,
++    /// Work changed while the maker was inspecting queues with the lock dropped.
++    maker_dirty: bool,
+     stop: bool,
+     next_id: u32,
+     next_allocation: u32,
+@@ -1044,6 +1046,7 @@ impl Pool {
+                 // The device's fixed-size internals: the block-maker thread's first work.
+                 asked: [true; INTERNALS],
+                 making: None,
++                maker_dirty: false,
+                 stop: false,
+                 next_id: 1,
+                 next_allocation: 1,
+@@ -1075,6 +1078,13 @@ impl Pool {
+         lock(&self.state)
+     }
+ 
++    fn wake_maker(&self, state: &mut State) {
++        if !state.maker_dirty {
++            state.maker_dirty = true;
++            self.changed.notify_all();
++        }
++    }
++
+     /// A command buffer took place `seq` in the commit order.
+     pub(crate) fn committed(&self, seq: u64) {
+         self.in_flight.fetch_add(1, Ordering::SeqCst);
+@@ -1182,7 +1192,9 @@ impl Pool {
+         let at = (state.held).partition_point(|&((_, commits), _)| commits <= mark.commits);
+         state.held.insert(at, ((object, mark.commits), mark.wait));
+         self.counters.rise(Gauge::ReleasesWaiting);
+-        self.changed.notify_all();
++        if at == 0 {
++            self.wake_maker(&mut state);
++        }
+     }
+ 
+     /// The completion thread ran a round of retirements: it wakes the block-maker thread where a
+@@ -1313,7 +1325,7 @@ impl Pool {
+             memory
+         };
+         // A take is a pool event: the block-maker thread tries a failed allocation again.
+-        state.failed[index] = false;
++        let retry = std::mem::take(&mut state.failed[index]);
+         let id = number(&mut state)?;
+         if state.stop {
+             return Err(Error::Quiesced);
+@@ -1331,16 +1343,17 @@ impl Pool {
+             }
+             self.counters.carved();
+             self.settle(&mut state, class);
+-            // The block-maker thread runs the idle rule on this take, and makes an allocation
+-            // where it took the class's last wholly free unit.
+-            self.changed.notify_all();
++            // Only opening an idle allocation can consume the reserve or change its age.
++            if idle_since.is_some() || retry {
++                self.wake_maker(&mut state);
++            }
+             return Ok(took(carve.block(id, class, len), false));
+         }
++        self.wake_maker(&mut state);
+         drop(state);
+         let memory = self.own(core, class, len, align, id, site)?;
+         let mut state = self.lock();
+         self.settle(&mut state, class);
+-        self.changed.notify_all();
+         Ok(took(memory, true))
+     }
+ 
+@@ -1468,7 +1481,7 @@ impl Pool {
+         }
+         state.idle_bytes[index] = idle;
+         let (weighed, reserve) = state.aging(class);
+-        let oldest = weighed.first().map_or(0, |&(since, _)| since);
++        let oldest = weighed.map_or(0, |(since, _)| since);
+         let shared = class == MemoryClass::Shared;
+         (self.counters).idle_since(shared, oldest);
+         (self.counters).reserve_bytes(shared, reserve);
+@@ -1527,8 +1540,8 @@ impl Pool {
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory);
+         }
+-        match state.aging(class).0.first() {
+-            Some(&(since, memory)) => {
++        match state.aging(class).0 {
++            Some((since, memory)) => {
+                 idle_due(since, now).map_or(Rule::Free(memory), Rule::KeepUntil)
+             }
+             None => Rule::Keep,
+@@ -1542,12 +1555,13 @@ impl Pool {
+         let wait = self.noted();
+         self.counters.fall_by(class.placed_gauge(), memory.len);
+         let mut state = self.lock();
+-        state.failed[class.index()] = false;
++        let mut wake = std::mem::take(&mut state.failed[class.index()]);
+         if let Some(allocation) = state.find(class, memory.memory) {
+             allocation.free.give(memory.base, memory.len);
+             allocation.live -= 1;
+             allocation.placed -= memory.len;
+             if allocation.live == 0 {
++                wake = true;
+                 allocation.texture = false;
+                 // Its idle time starts now, however long ago the block was released.
+                 allocation.idle_since = crate::host_time();
+@@ -1559,7 +1573,9 @@ impl Pool {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         state.returned.insert(memory.id);
+         self.settle(&mut state, class);
+-        self.changed.notify_all();
++        if wake {
++            self.wake_maker(&mut state);
++        }
+     }
+ 
+     /// Takes back an imported or exported block, for the block-maker thread to free, and then to
+@@ -1571,8 +1587,9 @@ impl Pool {
+         // Counted under the lock, before the block-maker thread can take it.
+         self.counters.rise(Gauge::ReleasesWaiting);
+         state.owned.push_back(((memory, release), wait));
+-        drop(state);
+-        self.changed.notify_all();
++        if state.owned.len() == 1 {
++            self.wake_maker(&mut state);
++        }
+     }
+ 
+     /// Takes back memory of its own that another thread's object held, for the block-maker
+@@ -1585,15 +1602,17 @@ impl Pool {
+     pub(crate) unsafe fn give_back_loose(&self, loose: Loose) {
+         // Counted before the block-maker thread can take it, so the gauge never falls first.
+         self.counters.rise(Gauge::ReleasesWaiting);
+-        self.lock().loose.push_back(loose);
+-        self.changed.notify_all();
++        let mut state = self.lock();
++        state.loose.push_back(loose);
++        if state.loose.len() == 1 {
++            self.wake_maker(&mut state);
++        }
+     }
+ 
+     /// Wakes the block-maker thread to weigh what another part of the device made idle: a
+     /// preprocess region ([`crate::indirect`]), or a parameter ring block ([`crate::ring`]).
+     pub(crate) fn nudge(&self) {
+-        drop(self.lock());
+-        self.changed.notify_all();
++        self.wake_maker(&mut self.lock());
+     }
+ 
+     /// An import's or an export's numbers: its block's, and its allocation's. Err:
+@@ -1605,7 +1624,9 @@ impl Pool {
+ 
+     /// Stops the block-maker thread once it finishes what it is doing.
+     pub(crate) fn stop(&self) {
+-        self.lock().stop = true;
++        let mut state = self.lock();
++        state.stop = true;
++        state.maker_dirty = true;
+         self.changed.notify_all();
+     }
+ 
+@@ -1616,8 +1637,10 @@ impl Pool {
+         if state.stop {
+             return false;
+         }
+-        state.asked[internal.index()] = true;
+-        self.changed.notify_all();
++        if !state.asked[internal.index()] {
++            state.asked[internal.index()] = true;
++            self.wake_maker(&mut state);
++        }
+         true
+     }
+ 
+@@ -1737,24 +1760,23 @@ impl State {
+         Some((allocation.carve(base), idle_since, long, ahead))
+     }
+ 
+-    /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
+-    /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
++    /// The oldest idle allocation the idle rule weighs, and the bytes of the reserve.
++    /// The last idle unit allocation, of
+     /// [`ALLOCATION_LEN`], in the order the allocations were made is the reserve, the class's
+     /// wholly free unit ([`whole`](Self::whole)): the rule neither weighs nor frees it. Takes land
+     /// in the first allocation with room, so the last is the one they reach last, and a class whose
+     /// takes come and go within a unit's bytes keeps its reserve with no allocation made or freed.
+     /// A long allocation, which a take longer than the unit made for itself, is never the reserve:
+     /// the rule frees it at its idle age, so it is not held for the device's life.
+-    fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
++    fn aging(&self, class: MemoryClass) -> (Option<(u64, vk::DeviceMemory)>, u64) {
+         let idle = (self.allocations[class.index()].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+         let reserve = idle.clone().rfind(|allocation| allocation.unit());
+-        let mut weighed: Vec<(u64, vk::DeviceMemory)> = idle
++        let oldest = idle
+             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
+             .map(|allocation| (allocation.idle_since, allocation.memory))
+-            .collect();
+-        weighed.sort_unstable_by_key(|&(since, _)| since);
+-        (weighed, reserve.map_or(0, |reserve| reserve.len))
++            .min_by_key(|&(since, _)| since);
++        (oldest, reserve.map_or(0, |reserve| reserve.len))
+     }
+ 
+     /// Takes the allocation of `class` whose memory is `memory` out of the pool, for the caller to
+@@ -1907,6 +1929,7 @@ pub(crate) fn run(core: Arc<Core>) {
+     let pool = &core.pool;
+     let mut state = pool.lock();
+     loop {
++        state.maker_dirty = false;
+         // A free whose wait is not over holds; a retirement round since this read wakes it.
+         let round = pool.rounds.load(Ordering::SeqCst);
+         let mut held = false;
+@@ -2046,7 +2069,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             state.freed_at[class.index()] = crate::host_time();
+             continue;
+         }
+-        if held && pool.rounds.load(Ordering::SeqCst) != round {
++        if state.maker_dirty || (held && pool.rounds.load(Ordering::SeqCst) != round) {
+             continue;
+         }
+         pool.awaiting.store(held, Ordering::SeqCst);

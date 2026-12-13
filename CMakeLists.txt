@@ -38,6 +38,7 @@ add_executable(ikernel
   kernel/ipc.cpp
   kernel/iosurface.cpp
   kernel/gpu.cpp
+  kernel/gpu_transport.cpp
   kernel/shm.cpp
   kernel/proc.cpp
   kernel/memobj.cpp

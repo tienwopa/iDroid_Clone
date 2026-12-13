@@ -11,6 +11,7 @@
 // which is the process's close of it, or its death.
 #pragma once
 #include <cstdint>
+#include <vector>
 
 namespace idroid::gpulink {
 
@@ -82,6 +83,15 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+  // One framebuffer swap. Inputs: surface, SwapEnd time, refresh period, wait event and
+  // value, release event and value. A zero event means none. The host releases the
+  // surface only after the window has confirmed its copy of this particular present.
+  kSubmitFrame = 15,
+};
+
+inline constexpr uint64_t kCanSubmitFrame = 1;  // kHello out[0]
+enum FrameResult : uint64_t {
+  kFrameShown = 1, kFrameCopied = 2, kFrameReleased = 4, kFrameWaitFailed = 8
 };
 
 struct Request {
@@ -110,5 +120,9 @@ struct Reply {
   uint64_t map_size;
   uint64_t out[kScalars];
 };
+
+// ikernel synchronous call. A returned descriptor belongs to the caller.
+bool exchange(int fd, const Request& rq, const void* struct_in, Reply& rp,
+              std::vector<uint8_t>& bytes, int* passed = nullptr);
 
 }  // namespace idroid::gpulink

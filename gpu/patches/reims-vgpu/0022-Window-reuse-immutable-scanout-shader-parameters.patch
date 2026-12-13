@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 20:23:01 +0800
+Subject: [PATCH] Window: reuse immutable scanout shader parameters
+
+Keep one read-only buffer for the most recent origin, stride and first word. A new binding cannot overwrite a buffer retained by an earlier command. Forget the binding on device recovery and retry refused allocations on the next draw.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@localhost>
+---
+ crates/reims-vgpu/src/graphics/sink.rs | 55 +++++++++++++++-----------
+ 1 file changed, 32 insertions(+), 23 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index e3d728c04874877df6d36ecd39b40793e7d46aaf..495a22f1200b10879ee3e38653de36d932bc5045 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -303,6 +303,8 @@ pub(crate) struct ScanoutDraw<P: Platform> {
+     color_pipelines: Mutex<ColorPipelines<P>>,
+     /// The colour's buffers, made for the colour of that count of changes.
+     color_buffers: Mutex<Option<(u64, ColorBuffers<P>)>>,
++    /// The read-only fragment buffer locating the scanout, keyed by its four shader words.
++    scanout_params: Mutex<Option<([u32; 4], P::Buffer)>>,
+     /// The colour's table last drawn (the module doc).
+     color_table: Mutex<Option<ColorTable<P>>>,
+     /// The ramps the tables of surfaces are drawn from, by pixel format, made at their first use.
+@@ -720,6 +722,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             color_functions: Kept::new(),
+             color_pipelines: Mutex::default(),
+             color_buffers: Mutex::default(),
++            scanout_params: Mutex::default(),
+             color_table: Mutex::new(None),
+             ramps: Mutex::default(),
+             scanout_ramp: Kept::new(),
+@@ -759,6 +762,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         self.color_functions.forget();
+         self.color_pipelines.lock().clear();
+         *self.color_buffers.lock() = None;
++        *self.scanout_params.lock() = None;
+         *self.color_table.lock() = None;
+         self.ramps.lock().clear();
+         self.scanout_ramp.forget();
+@@ -1499,6 +1503,21 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         Some(made)
+     }
+ 
++    /// Reuse the immutable origin, stride and first-word parameters. Each command buffer
++    /// retains its binding, including when a later scanout needs different parameters.
++    fn scanout_parameters(&self, read: &ScanoutRead<P>) -> Option<P::Buffer> {
++        let words = [read.origin.0, read.origin.1, read.stride_words, read.first_word];
++        let mut kept = self.scanout_params.lock();
++        if let Some((key, buffer)) = kept.as_ref()
++            && *key == words
++        {
++            return Some(buffer.clone_ref());
++        }
++        let buffer = self.buffer_of(words.map(u32::to_le_bytes).as_flattened())?;
++        *kept = Some((words, buffer.clone_ref()));
++        Some(buffer)
++    }
++
+     /// A shared buffer holding `bytes`; `None` where the platform refuses it.
+     fn buffer_of(&self, bytes: &[u8]) -> Option<P::Buffer> {
+         let length = u64::try_from(bytes.len()).ok()?;
+@@ -1818,11 +1837,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+             Some(_) => None,
+         };
+         let scanout_at = match read {
+-            Read::Scanout(r) => {
+-                let words = [r.origin.0, r.origin.1, r.stride_words, r.first_word];
+-                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+-                Some(self.buffer_of(&bytes)?)
+-            }
++            Read::Scanout(r) => Some(self.scanout_parameters(r)?),
+             Read::Surface(_) => None,
+         };
+         let Some(encoder) = self.window_color_encoder(command_buffer, texture, at) else {
+@@ -3097,24 +3112,15 @@ mod tests {
+         assert_eq!(bytes_of(&buffers.tables[2]), floats(&post));
+         assert_eq!(buffers.tables[2].id(), bound[3].1);
+ 
+-        // The same colour again: only the scanout's place is made.
++        // Repeated draws retain even the same parameter buffer. Keep one such command alive
++        // across the move below, as when the next frame arrives before its predecessor retires.
++        let origin_buffer = bound[5].1;
+         let mark = log.mark();
+-        let _ = draw.encode(&drawable, region, None, None).unwrap();
+-        assert_eq!(
+-            log.sels_since(mark)
+-                .iter()
+-                .filter(|s| **s == NEW_BUFFER)
+-                .count(),
+-            1
+-        );
+-        for made in [NEW_TEXTURE, NEW_PIPELINE, NAMED] {
+-            assert_eq!(
+-                log.sels_since(mark).iter().filter(|s| **s == made).count(),
+-                0,
+-                "{made}"
+-            );
++        let (previous, _) = draw.encode(&drawable, region, None, None).unwrap();
++        for made in [NEW_BUFFER, NEW_TEXTURE, NEW_PIPELINE, NAMED] {
++            assert_eq!(count_since(&platform, mark, made), 0, "{made}");
+         }
+-        assert_eq!(fragment_buffers(&platform, mark)[..5], bound[..5]);
++        assert_eq!(fragment_buffers(&platform, mark), bound);
+ 
+         // A matrix and a plane table, into a region off the drawable's corner: the buffers are
+         // made again, and the scanout's place names the region's corner.
+@@ -3159,6 +3165,9 @@ mod tests {
+         let bound = fragment_buffers(&platform, mark);
+         assert_eq!(bound[0].1, buffers.properties.id());
+         assert_eq!(scanout_words(&made, bound[5].1), [8, 4, 64, 0]);
++        assert_ne!(bound[5].1, origin_buffer);
++        assert_eq!(scanout_words(&made, origin_buffer), [0, 0, 64, 0]);
++        drop(previous);
+ 
+         // Every stage off again: the present shaders' pass, as before.
+         set_color(&presented, 3, Default::default());
+@@ -3313,8 +3322,8 @@ mod tests {
+         assert_eq!(count_since(&platform, mark, DRAW), 1);
+         assert_eq!(
+             count_since(&platform, mark, NEW_BUFFER),
+-            1,
+-            "the scanout's place"
++            0,
++            "the scanout keeps its parameter buffer"
+         );
+         assert_eq!(count_since(&platform, mark, NEW_TEXTURE), 0);
+         assert_eq!(count_since(&platform, mark, NEW_PIPELINE), 0);

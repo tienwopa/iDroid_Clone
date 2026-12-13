@@ -146,8 +146,14 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
-// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
-uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
+// A kevent receive reports the complete copied span, including its requested trailer.
+struct KeventMessage {
+  uint64_t address = 0;
+  uint32_t size = 0, member = 0;
+  bool more = false;
+};
+uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t capacity,
+                      bool from_end, KeventMessage& result);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);

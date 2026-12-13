@@ -238,4 +238,44 @@ idroid_guest_cas32_recover:
     ret
     .size idroid_guest_cas32, .-idroid_guest_cas32
 
+// Copied with its literals into the guest RX trampoline. The ARM absolute and
+// continuous time traps have no arguments. Only x0 and the thunk's scratch x17
+// change on return. The entire read can be interrupted like guest commpage code.
+    .section .rodata
+    .p2align 3
+    .global idroid_clock_read, idroid_clock_literals
+idroid_clock_read:
+    ldr x17, .Lclock_selector
+    eor x17, x17, x16
+    cbnz x17, .Lclock_other             // a different call branched straight to this site
+    isb
+    mrs x0, cntvct_el0
+    ldr x17, .Lclock_origin
+    sub x0, x0, x17
+    // Compute floor(elapsed * guest_hz / host_hz) without overflowing the
+    // intermediate product. CNTFRQ_EL0 supplies a 32-bit frequency.
+    ldr x17, .Lclock_host_hz
+    udiv x16, x0, x17
+    msub x0, x16, x17, x0             // remainder
+    ldr x17, .Lclock_guest_hz
+    mul x0, x0, x17
+    madd x16, x16, x17, x17           // whole seconds plus the guest's initial second
+    ldr x17, .Lclock_host_hz
+    udiv x0, x0, x17
+    add x0, x16, x0
+    ldr x16, .Lclock_selector
+    ldr x17, .Lclock_resume
+    br x17
+.Lclock_other:
+    ldr x17, .Lclock_dispatch
+    br x17
+    .p2align 3
+idroid_clock_literals:
+.Lclock_selector: .quad 0
+.Lclock_origin:   .quad 0
+.Lclock_host_hz:  .quad 0
+.Lclock_guest_hz: .quad 0
+.Lclock_resume:   .quad 0
+.Lclock_dispatch: .quad 0
+
     .section .note.GNU-stack,"",%progbits

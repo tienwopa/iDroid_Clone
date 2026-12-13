@@ -16,4 +16,7 @@ status after move to none: kr=0 count=10 mps_pset=0
 move to none again: kr=12
 destroy b: kr=0
 status after its set went: kr=0 count=10 mps_pset=0
+ready member order: 10 12 11 13
+query ready member size: too large=1
+order after size query: 12 10 13 11
 end: reached

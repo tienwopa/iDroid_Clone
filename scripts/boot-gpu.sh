@@ -67,7 +67,24 @@ if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 if [ -n "$GPU" ]; then
     R=${REFRESH:-$(adb shell dumpsys display 2>/dev/null | grep -a -o 'supportedRefreshRates \[[^]]*' | head -1 |
         tr -c '0-9.\n' ' ' | tr ' ' '\n' | sort -n | tail -1 | cut -d. -f1)}
-    [ -n "$R" ] && [ "$R" -gt 60 ] && GPU="$GPU --refresh $R"
+    rate=60
+    if [[ $R =~ ^[0-9]{1,3}$ ]] && (( 10#$R > 60 && 10#$R <= 240 )); then
+        rate=$((10#$R))
+        GPU="$GPU --refresh $rate"
+    fi
+    # Later ikernel options may select another rate. Give its last valid selection to
+    # the window backend as well: an AImageReader cannot report the panel's timing.
+    previous=
+    for arg in "$@"; do
+        if [ "$previous" = --refresh ]; then
+            if [[ $arg =~ ^[0-9]{1,3}$ ]] && (( 10#$arg >= 10 && 10#$arg <= 240 )); then
+                rate=$((10#$arg))
+            fi
+            previous=
+        else
+            previous=$arg
+        fi
+    done
 fi
 # The panel's pictures as the GPU's own buffers (kernel/display_link.h), where the app is
 # installed: its package carries the relay this user runs as the app's, found at each start of
@@ -90,7 +107,7 @@ if [ -n "$GPU" ]; then
     for f in reims-graphics Info.plist wire-version-3 _CodeSignature/CodeResources; do
         adb push -q "$GPU_OUT/bundle/reims-graphics.bundle/$f" "$B/$f"
     done
-    adb shell "cd $M && rm -f host.log && (${HOST_ENV:-} HOME=$M TMPDIR=$M/tmp setsid bin/gpu-host ${HOST_FLAGS--v} $DLINK $SOCKET > host.log 2>&1 < /dev/null & echo \$! > host.pid); \
+    adb shell "cd $M && rm -f host.log && (REIMS_VGPU_WINDOW_REFRESH_RATE=$rate ${HOST_ENV:-} HOME=$M TMPDIR=$M/tmp setsid bin/gpu-host ${HOST_FLAGS--v} $DLINK $SOCKET > host.log 2>&1 < /dev/null & echo \$! > host.pid); \
       i=0; until grep -q 'listening on' host.log 2>/dev/null || [ \$i -ge 100 ]; do sleep 0.1; i=\$((i+1)); done; \
       grep -q 'listening on' host.log || { echo 'the host did not start'; cat host.log; exit 1; }"
 fi

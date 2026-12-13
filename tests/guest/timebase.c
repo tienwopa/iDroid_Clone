@@ -13,6 +13,16 @@ static int64_t wall_us(void) {
   return (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
 }
 
+// The ARM time traps in the test executable go through ikernel's ordinary
+// dispatcher. Bracket the public clock with two independent reads of the same
+// clock, including on hosts whose counter needs scaling to 24 MHz
+static uint64_t time_trap(uint32_t number) {
+  register uint64_t result __asm__("x0");
+  register uint64_t call __asm__("x16") = number;
+  __asm__ volatile("svc #0x80" : "=r"(result), "+r"(call) : : "cc", "memory");
+  return result;
+}
+
 int main(void) {
   mach_timebase_info_data_t tb;
   uint64_t hz = 0;
@@ -20,6 +30,15 @@ int main(void) {
   if (mach_timebase_info(&tb) || sysctlbyname("hw.tbfrequency", &hz, &size, NULL, 0)) return 1;
   printf("Mach timebase %u/%u, frequency %llu Hz\n", tb.numer, tb.denom, (unsigned long long)hz);
   if (hz != 24000000 || tb.numer * 3ull != tb.denom * 125ull) return 1;
+
+  for (int i = 0; i < 256; ++i) {
+    uint64_t low = time_trap((uint32_t)-3);  // MACH_ARM_TRAP_ABSTIME
+    uint64_t value = mach_absolute_time();
+    if (value < low || value > time_trap((uint32_t)-3)) return 1;
+    low = time_trap((uint32_t)-4);  // MACH_ARM_TRAP_CONTTIME
+    value = mach_continuous_time();
+    if (value < low || value > time_trap((uint32_t)-4)) return 1;
+  }
 
   // Bracket both Mach clocks with wall time so preemption does not skew the comparison.
   int64_t before = wall_us();

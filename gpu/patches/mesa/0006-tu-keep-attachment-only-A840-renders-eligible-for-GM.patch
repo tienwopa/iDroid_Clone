@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 15:40:16 +0800
+Subject: [PATCH] tu: keep attachment-only A840 renders eligible for GMEM
+
+Qualify static pipeline feedback against the layouts of all attachments. Dynamic state, ambiguous layouts and inherited passes keep the previous path.
+
+Generated-by: LLM
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Inappropriate [iDroid A840 profile]
+---
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  1 +
+ src/freedreno/vulkan/tu_pass.cc       | 31 +++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_pass.h        |  4 ++++
+ 3 files changed, 36 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index bae6029c11b9a6afd7b255beea01e99d23c63e21..6c2f45089d4920331543620b93c0399c517ee471 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5675,6 +5675,7 @@ static void
+ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
+ {
+    if (cmd_state->pipeline_disable_gmem &&
++       !(cmd_state->subpass && cmd_state->subpass->excludes_texture_feedback) &&
+        !cmd_state->rp.disable_gmem) {
+       /* VK_EXT_attachment_feedback_loop_layout allows feedback loop to involve
+        * not only input attachments but also sampled images or image resources.
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 613ccf51eac49212747c4856c6a8563562b1b267..edd512b93202ff1f677be2f9ec178f27d391b81b 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1444,6 +1444,24 @@ tu_setup_dynamic_attachment(struct tu_render_pass_attachment *att,
+       att->cpp = vk_format_get_blocksize(att->format) * att->samples;
+ }
+ 
++/* A descriptor cannot sample an image in an attachment-only layout. Keep
++ * GENERAL, explicit feedback, extension state and resolves conservative.
++ * Use the actual rendering attachments, never inheritance formats.
++ */
++static bool
++tu_attachment_only(const VkRenderingAttachmentInfo *att)
++{
++   if (!att || att->imageView == VK_NULL_HANDLE)
++      return true;
++   if (att->pNext || att->resolveMode != VK_RESOLVE_MODE_NONE)
++      return false;
++   return att->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
++          att->imageLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
++          att->imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
++          att->imageLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
++          att->imageLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
++}
++
+ void
+ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                              const VkRenderingInfo *info)
+@@ -1459,6 +1477,18 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    *pass = {};
+    *subpass = {};
+ 
++   if (device->physical_device->idroid_a840 && !info->pNext && !info->flags &&
++       tu_attachment_only(info->pDepthAttachment) &&
++       tu_attachment_only(info->pStencilAttachment)) {
++      subpass->excludes_texture_feedback = true;
++      for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
++         if (!tu_attachment_only(&info->pColorAttachments[i])) {
++            subpass->excludes_texture_feedback = false;
++            break;
++         }
++      }
++   }
++
+    if (info->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT) {
+       *resolve_subpass = {};
+       resolve_subpass->custom_resolve = true;
+@@ -1928,6 +1958,7 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
+    subpass->color_attachments = cmd_buffer->dynamic_color_attachments;
+    subpass->resolve_attachments = NULL;
+    subpass->feedback_invalidate = false;
++   subpass->excludes_texture_feedback = false;
+    subpass->feedback_loop_ds = subpass->feedback_loop_color = false;
+    subpass->input_count = 0;
+    subpass->samples = static_cast<VkSampleCountFlagBits>(0);
+diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
+index c1b9f6205fe87b7d3b3526f3ccc7834cb923a3d1..ac2b1cce11ac6aeadffc8fd1e9fee6e36fc4db0e 100644
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -57,6 +57,10 @@ struct tu_subpass
+ 
+    bool legacy_dithering_enabled;
+ 
++   /* Known only for an explicit dynamic rendering instance with attachment-only
++    * layouts. Inherited or legacy subpasses do not carry this proof.
++    */
++   bool excludes_texture_feedback;
+    bool feedback_loop_color;
+    bool feedback_loop_ds;
+ 

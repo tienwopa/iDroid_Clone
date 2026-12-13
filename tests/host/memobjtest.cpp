@@ -232,6 +232,31 @@ int main() {
   shm::init();
   memobj::init();
 
+  // Enumerate past a reservation to a live file mapping, then change its
+  // protection. Region replies must continue to reflect the caller's map.
+  {
+    const uint64_t page = vm::kPage;
+    const uint64_t at = reinterpret_cast<uint64_t>(res) + (60ull << 20);
+    char file[320];
+    snprintf(file, sizeof file, "%s/region with spaces", path::g_shm_dir);
+    int fd = open(file, O_CREAT | O_EXCL | O_RDWR, 0600);
+    check(fd >= 0 && ftruncate(fd, 3 * page) == 0, "create region file");
+    void* address = reinterpret_cast<void*>(at);
+    check(mmap(address, page, PROT_READ, MAP_SHARED | MAP_FIXED, fd, page) == address,
+          "map file at nonzero offset");
+    memobj::Region r{};
+    check(memobj::next_guest_region(at - page, &r) && r.lo == at && r.hi == at + page &&
+              r.offset == page && r.shared && r.prot == PROT_READ, "skip reservation");
+    check(mprotect(address, page, PROT_READ | PROT_WRITE) == 0 &&
+              memobj::next_guest_region(at + page - 1, &r) && r.lo == at &&
+              r.prot == (PROT_READ | PROT_WRITE), "observe changed protection");
+    check(!memobj::next_guest_region(vm::kGuestHi, &r), "stop at guest limit");
+    check(mmap(address, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+              address, "restore reservation");
+    close(fd);
+    unlink(file);
+  }
+
   struct sigaction sa {};
   sa.sa_sigaction = segv_handler;
   sa.sa_flags = SA_SIGINFO;

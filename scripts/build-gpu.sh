@@ -98,10 +98,16 @@ build_bundle() {
     # dependency, bound two-level so dyld loads IOGPU with the bundle; compat's stub names it.
     local B=$OUT/reims-graphics.bundle WIRE
     rm -rf "$B"; mkdir -p "$B"
+    local widget
+    for widget in widget_image_cache widget_list_visibility; do
+        xcrun clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -Os -Wall -Werror \
+            -fno-objc-arc -c "$REPO/gpu/bundle/$widget.m" -o "$OUT/$widget.o"
+    done
     xcrun clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc \
         -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
         -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
-        -F "$COMPAT" -framework IOGPU "$OBJ"/*.o -o "$B/reims-graphics"
+        -F "$COMPAT" -framework IOGPU -framework CoreGraphics -framework CoreFoundation \
+        "$OBJ"/*.o "$OUT/widget_image_cache.o" "$OUT/widget_list_visibility.o" -o "$B/reims-graphics"
     WIRE=$(sed -n 's/^#define RGFX_VERSION \([0-9][0-9]*\)$/\1/p' \
         "$RVG/crates/reims-vgpu-graphics/include/reims_graphics_wire.h")
     # iOS bundles are flat: the plist and the executable side by side.

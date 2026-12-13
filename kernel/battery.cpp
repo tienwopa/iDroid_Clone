@@ -106,8 +106,8 @@ void report(const Report& r) {
   }
   shm::futex_wake_all(&g_shared->generation);
   if (first)
-    logf("ikernel: battery: %d%%, %s, status %d, %d mV, %d mA, %d mAh, %d cycles", r.percent,
-         r.plugged ? "external power" : "on battery", r.status, r.voltage, r.current, r.charge, r.cycles);
+    logf("ikernel: battery: %d%%, %s, status %d, %d mV, %d mA, %d mAh, %d cycles, capacity level %d", r.percent,
+         r.plugged ? "external power" : "on battery", r.status, r.voltage, r.current, r.charge, r.cycles, r.capacity_level);
 }
 
 bool current(Report* out, int64_t* full_charge) {

@@ -21,6 +21,12 @@ struct Report {
   int32_t current;      // mA into the battery, negative while it discharges
   int32_t charge;       // mAh left; -1: not known
   int32_t cycles;       // -1: not known
+  int32_t capacity_level; // BatteryManager.BATTERY_CAPACITY_LEVEL_*; 0: unknown (legacy record)
+
+  bool critical() const {
+    // Android reports the shutdown threshold separately from charge percentage.
+    return capacity_level >= 1 && capacity_level <= 5 ? capacity_level == 1 : percent <= 1;
+  }
 };
 inline constexpr int32_t kStatusCharging = 2, kStatusFull = 5;  // BatteryManager's
 

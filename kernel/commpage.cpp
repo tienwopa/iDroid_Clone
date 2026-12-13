@@ -35,9 +35,6 @@ uint64_t cntvct() {
   return v;
 }
 
-const uint64_t host_frequency = cntfrq();
-const uint64_t boot_counter = cntvct();
-
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
   unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
@@ -74,13 +71,15 @@ uint64_t capabilities(int ncpu) {
 
 }  // namespace
 
+const HostCounter host_counter{cntvct(), cntfrq()};
+
 uint64_t frequency() { return kFrequency; }
 
 uint64_t absolute_time() {
-  const uint64_t elapsed = cntvct() - boot_counter;
-  if (host_frequency == kFrequency) return kFrequency + elapsed;
-  return kFrequency + elapsed / host_frequency * kFrequency +
-         elapsed % host_frequency * kFrequency / host_frequency;
+  const uint64_t elapsed = cntvct() - host_counter.origin;
+  if (host_counter.hz == kFrequency) return kFrequency + elapsed;
+  return kFrequency + elapsed / host_counter.hz * kFrequency +
+         elapsed % host_counter.hz * kFrequency / host_counter.hz;
 }
 
 void install() {
@@ -118,8 +117,8 @@ void install() {
   }
   // The A15 timebase is also used by Swift when it converts task deadlines to ticks.
   // Only let the guest read the hardware counter directly when its frequency matches.
-  const bool direct = host_frequency == kFrequency;
-  put<uint64_t>(rw, 0x088, direct ? kFrequency - boot_counter : 0);
+  const bool direct = host_counter.hz == kFrequency;
+  put<uint64_t>(rw, 0x088, direct ? kFrequency - host_counter.origin : 0);
   put<uint8_t>(rw, 0x090, direct ? 1 : 0);  // USER_TIMEBASE_SPEC or USER_TIMEBASE_NONE
   put<uint8_t>(rw, 0x091, 0);                          // no continuous hw clock
   put<uint64_t>(rw, 0x098, 0);                         // continuous == absolute (no sleep)

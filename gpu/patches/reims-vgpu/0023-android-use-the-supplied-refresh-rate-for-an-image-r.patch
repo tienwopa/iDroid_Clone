@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 06:28:32 +0800
+Subject: [PATCH] android: use the supplied refresh rate for an image reader
+ screen
+
+The image reader has no timing of its own. Use the configured window rate when reporting its screen so a 120 Hz guest does not acknowledge two presents on one 60 Hz refresh. Keep 60 Hz when no rate is supplied.
+
+Upstream-Status: Pending
+Signed-off-by: liuliuya2333 <355601557+liuliuya2333@users.noreply.github.com>
+---
+ crates/reims-vgpu-window/src/native/android.rs | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index acb2e7e9352307793e67e2891988cd52f4d4da63..eb12fb98c41fafe08d4c1d0873b9ff47eb6cff9f 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -26,7 +26,7 @@
+ //! (`ANativeWindow_getWidth` and `ANativeWindow_getHeight`), a pixel a point, and the image its
+ //! whole area until the guest sets a scanout, whose mode it then takes, aspect-fit
+ //! (`crate::geometry::layout`). The host's screens are one screen of the size the window had
+-//! when it was given, at [`REFRESH_HZ`] ([`host_screens`]).
++//! when it was given, at the refresh rate the host supplies ([`host_screens`]).
+ //!
+ //! **What it does not do.** It takes no input, draws no cursor of the guest's and asks no
+ //! question: the host's own window does what it wants of those.
+@@ -56,9 +56,6 @@ use crate::told;
+ /// (`native/sdl_thread/render.rs`): a presenter's first swapchain is made on it.
+ const STACK: usize = 8 << 20;
+ 
+-/// The rate the host's one screen runs at, in Hz ([`host_screens`]): the window names none.
+-const REFRESH_HZ: f64 = 60.0;
+-
+ // The NDK's `ANativeWindow` calls (`android/native_window.h`), in `libnativewindow.so` from API
+ // level 26.
+ #[link(name = "nativewindow")]
+@@ -403,16 +400,19 @@ pub(crate) fn now() -> MonoTime {
+ }
+ 
+ /// The host's screens: one of the size the window the host gave last had when it was given, a
+-/// pixel a point, at [`REFRESH_HZ`]; none where the host gave no window.
++/// pixel a point; none where the host gave no window. An image reader's window has no
++/// physical display timing. Its host can supply the panel rate through the usual window
++/// refresh setting; without it, keep the default 60 Hz screen.
+ pub(crate) fn host_screens() -> Vec<HostScreen> {
+     let pixels = GIVEN.lock().pixels;
++    let refresh_hz = f64::from(crate::env::settings().refresh_mhz.unwrap_or(60_000)) / 1000.0;
+     pixels
+         .map(|pixels| HostScreen {
+             id: 0,
+             pixels,
+             scale: 1.0,
+-            refresh_hz: REFRESH_HZ,
+-            rates_hz: vec![REFRESH_HZ],
++            refresh_hz,
++            rates_hz: vec![refresh_hz],
+         })
+         .into_iter()
+         .collect()

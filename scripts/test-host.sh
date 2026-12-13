@@ -16,7 +16,22 @@ case "$TARGET" in
   *) echo "IDROID_TARGET=$TARGET: shell, app or local" >&2; exit 1 ;;
 esac
 mkdir -p build/host
+perf_tests="timerqueuetest surfacerangestest iosurfacemappingtest gputransporttest keventfdtest displayeventtest"
+build_perf_tests() {
+  for test in $perf_tests; do
+    source="tests/host/$test.cpp"
+    case "$test" in
+      displayeventtest) "$@" -pthread "$source" -o "build/host/$test" ;;
+      iosurfacemappingtest) "$@" -pthread "$source" kernel/iosurface.cpp kernel/shm.cpp kernel/log.cpp -o "build/host/$test" ;;
+      gputransporttest) "$@" "$source" kernel/gpu_transport.cpp -o "build/host/$test" ;;
+      keventfdtest) "$@" -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        "$source" kernel/kevent.cpp kernel/darwin.cpp -o "build/host/$test" ;;
+      *) "$@" "$source" -o "build/host/$test" ;;
+    esac
+  done
+}
 if [ -x "$CXX" ]; then
+  build_perf_tests "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti
   # --gc-sections: the test calls into the kernel's own files, and drops what it does not.
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -39,7 +54,8 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/machotest.cpp -o build/host/machotest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/msgtest.cpp kernel/ipc.cpp kernel/kevent.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/msgtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
@@ -58,6 +74,13 @@ elif [ "$1" = build ] || [ "$TARGET" != local ]; then
 elif [ ! -f build/host/locktest ] || [ ! -f build/host/pathtest ] || [ ! -f build/host/waittest ] || [ ! -f build/host/stattest ] || [ ! -f build/host/torchtest ] || [ ! -f build/host/iokittest ]; then
   echo "test-host.sh: no NDK ($NDK) and no build/host binaries from another machine" >&2
   exit 1
+else
+  for test in $perf_tests; do
+    if [ ! -x "build/host/$test" ]; then
+      build_perf_tests "${CXX_HOST:-c++}" -std=gnu++20 -O2
+      break
+    fi
+  done
 fi
 # fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
@@ -79,7 +102,8 @@ if [ "$TARGET" = local ] && [ ! -x build/host/xattrtest ]; then
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp -o build/host/msgtest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/msgtest.cpp kernel/ipc.cpp kernel/kevent.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/msgtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/memobjtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -102,6 +126,7 @@ fi
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
   chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest
+  for test in $perf_tests; do "build/host/$test"; done
   build/host/machotest
   build/host/pathtest
   build/host/fdtest
@@ -119,6 +144,10 @@ if [ "$TARGET" = local ]; then
   exec build/host/locktest
 fi
 adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest /data/local/tmp/idroid/ >/dev/null
+for test in $perf_tests; do
+  adb push -q "build/host/$test" "/data/local/tmp/idroid/$test"
+  adb shell "/data/local/tmp/idroid/$test"
+done
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest

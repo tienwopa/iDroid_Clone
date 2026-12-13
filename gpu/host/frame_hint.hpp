@@ -51,6 +51,8 @@
 
 #include <algorithm>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
 #include <vector>
 
 class FrameHint {
@@ -88,15 +90,58 @@ class FrameHint {
     loaded_ = true;
   }
 
+  void start() {
+    if (!load()) return;
+    worker_ = std::thread([this] {
+      std::unique_lock<std::mutex> hold(lock_);
+      for (;;) {
+        changed_.wait(hold, [this] { return stopping_ || sample_ns_; });
+        if (stopping_) break;
+        const int64_t actual = sample_ns_, period = sample_period_;
+        const int32_t reporter = sample_tid_;
+        sample_ns_ = 0;
+        hold.unlock();
+        deliver(actual, period, reporter);
+        hold.lock();
+      }
+      if (session_) seams_.close(session_);
+    });
+  }
+
+  ~FrameHint() {
+    if (!worker_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      stopping_ = true;
+    }
+    changed_.notify_one();
+    worker_.join();
+  }
+
   // A frame the window drew, `actual_ns` after the compositor's swap, against a refresh of
   // `period_ns`. Nothing for a time of none, or a frame that took a second or more (a guest
   // that stood still, not a frame).
   void report(int64_t actual_ns, int64_t period_ns) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
-    std::lock_guard<std::mutex> hold(lock_);
-    if (!load()) return;
+    if (!manager_) return;
+    const int32_t reporter = seams_.self();
+    if (!worker_.joinable()) {
+      deliver(actual_ns, period_ns, reporter);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      sample_ns_ = actual_ns;
+      sample_period_ = period_ns;
+      sample_tid_ = reporter;
+    }
+    changed_.notify_one();
+  }
+
+ private:
+  void deliver(int64_t actual_ns, int64_t period_ns, int32_t reporter) {
     const int64_t now = seams_.now();
-    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now);
+    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) update_threads(now, reporter);
     if (!session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
@@ -109,7 +154,6 @@ class FrameHint {
     note(now, actual_ns);
   }
 
- private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
@@ -194,10 +238,9 @@ class FrameHint {
 
   // Rank threads only on fallback. Within each group keep current members ahead of new
   // arrivals, so a new host thread can replace a library worker without displacing a peer.
-  std::vector<int32_t> preferred() const {
+  std::vector<int32_t> preferred(int32_t self) const {
     std::vector<int32_t> held_host, fresh_host, held_library, fresh_library;
     std::vector<int32_t> chosen;
-    const int32_t self = seams_.self();
     for (int32_t tid : all_) {
       if (tid == self) {
         chosen.push_back(tid);
@@ -229,7 +272,7 @@ class FrameHint {
     return true;
   }
 
-  void update_threads(int64_t now) {
+  void update_threads(int64_t now, int32_t reporter) {
     threads_at_ = now;
     auto all = seams_.threads();
     if (all.empty() || all == all_) return;
@@ -243,13 +286,13 @@ class FrameHint {
     size_t n = all_.size();
     std::vector<int32_t> ranked;
     if (n > kMaxSessionThreads) {
-      ranked = preferred();
+      ranked = preferred(reporter);
       n = kMaxSessionThreads;
       if (try_threads(ranked, n)) return;
     } else if (try_threads(all_, n)) return;
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
-      if (ranked.empty()) ranked = preferred();
+      if (ranked.empty()) ranked = preferred(reporter);
       const size_t cap = platform_limit();
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
@@ -283,7 +326,12 @@ class FrameHint {
   }
 
   void (*say_)(const char* fmt, ...);
-  std::mutex lock_;  // all below
+  std::mutex lock_;
+  std::condition_variable changed_;
+  std::thread worker_;
+  bool stopping_ = false;
+  int64_t sample_ns_ = 0, sample_period_ = 0;
+  int32_t sample_tid_ = 0;
   Seams seams_;
   bool loaded_ = false, refused_ = false;
   void* manager_ = nullptr;

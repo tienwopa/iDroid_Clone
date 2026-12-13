@@ -186,7 +186,7 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_mk_timer_cancel_trap: {
       uint64_t t = 0;
       uint64_t kr = static_cast<uint64_t>(ipc::mk_timer_cancel(static_cast<uint32_t>(a[0]), &t));
-      if (a[1]) put<uint64_t>(a[1], t);
+      if (!kr && a[1]) put<uint64_t>(a[1], t);
       return kr;
     }
 

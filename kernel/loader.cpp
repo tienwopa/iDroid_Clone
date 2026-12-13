@@ -380,17 +380,36 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) {
   return 0;
 }
 
+extern "C" const uint8_t idroid_clock_read[], idroid_clock_literals[];
+struct ClockLiterals {
+  uint64_t selector, origin, host_hz, guest_hz, resume, dispatch;
+};
+struct SvcSite {
+  uint64_t pc;
+  uint32_t clock_selector = 0;
+  uint64_t entry = 0;
+};
+
+size_t clock_code_size() {
+  return reinterpret_cast<uintptr_t>(idroid_clock_literals) - reinterpret_cast<uintptr_t>(idroid_clock_read);
+}
+
+size_t svc_trampoline_size(const std::vector<SvcSite>& sites) {
+  size_t clocks = std::count_if(sites.begin(), sites.end(), [](const SvcSite& site) { return site.clock_selector != 0; });
+  return 0x20 + sites.size() * 24 + clocks * (clock_code_size() + sizeof(ClockLiterals));
+}
+
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
 // Layout:
 //   +0x00..+0x17: shared 6-insn dispatcher (saves x15, loads pc_table[i] into fast_uc.pc, br host)
 //   +0x18..+0x1F: .quad &idroid_fast_svc_entry
 //   +0x20..      : N * 16-byte per-site thunks (mrs x17,tpidr_el0; str x16,[x17,#72]; movz x16,#i; b +0)
-//   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
-bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
+//   +pc_table_off: N * 8-byte return PCs, followed by the optional clock readers
+bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, std::vector<SvcSite>& sites) {
   if (sites.empty() || sites.size() > 65535) return false;
   uint64_t pc_table_off = 0x20 + sites.size() * 16;
-  uint64_t need = pc_table_off + sites.size() * 8;
-  if (need > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
+  uint64_t clock_at = tramp + pc_table_off + sites.size() * 8;
+  if (svc_trampoline_size(sites) > tramp_len || pc_table_off - 4 >= (1ull << 20)) return false;
 
   void* mem = mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -422,8 +441,18 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
       munmap(mem, tramp_len);
       return false;
     }
-    uint64_t ret_pc = sites[i] + 4;
+    auto& site = sites[i];
+    const uint64_t ret_pc = site.pc + 4;
     memcpy(reinterpret_cast<void*>(tramp + pc_table_off + i * 8), &ret_pc, 8);
+    site.entry = t_addr;
+    if (site.clock_selector) {
+      const auto& counter = commpage::host_counter;
+      const ClockLiterals data{site.clock_selector, counter.origin, counter.hz, commpage::kFrequency, ret_pc, t_addr};
+      memcpy(reinterpret_cast<void*>(clock_at), idroid_clock_read, clock_code_size());
+      memcpy(reinterpret_cast<void*>(clock_at + clock_code_size()), &data, sizeof data);
+      site.entry = clock_at;
+      clock_at += clock_code_size() + sizeof data;
+    }
   }
 
   __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + tramp_len));
@@ -484,7 +513,7 @@ void patch_shared_cache_fast_svc() {
     if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
     const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
 
-    std::vector<uint64_t> svc_sites;
+    std::vector<SvcSite> svc_sites;
     for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
       uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
       if (len < 8 || len > mh[5] - at) break;
@@ -511,7 +540,14 @@ void patch_shared_cache_fast_svc() {
                 uint32_t prev = i > 0 ? w[i - 1] : 0;
                 bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
                                   prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
-                if (!skip_fast) svc_sites.push_back(saddr + i * 4);
+                if (!skip_fast) {
+                  // MOVN W16,#2/#3 selects MACH_ARM_TRAP_ABSTIME/CONTTIME. Keep the normal
+                  // dispatch when counting traps for a debugger. The reader rechecks x16.
+                  uint32_t clock = 0;
+                  if (!probes_configured() && (prev == 0x12800050u || prev == 0x12800070u))
+                    clock = ~((prev >> 5) & 0xffffu);
+                  svc_sites.push_back({saddr + i * 4, clock});
+                }
               }
             }
           }
@@ -521,8 +557,8 @@ void patch_shared_cache_fast_svc() {
     }
 
     if (!svc_sites.empty()) {
-      uint64_t tramp_len = vm::round_up(0x20 + svc_sites.size() * 24);
-      uint64_t tramp = alloc_trampoline_near(svc_sites.front(), svc_sites.back() + 4, tramp_len);
+      uint64_t tramp_len = vm::round_up(svc_trampoline_size(svc_sites));
+      uint64_t tramp = alloc_trampoline_near(svc_sites.front().pc, svc_sites.back().pc + 4, tramp_len);
       if (tramp && emit_svc_trampoline(tramp, tramp_len, svc_sites)) {
         if (g_nro_ranges < kMaxRoRanges) {
           g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
@@ -531,8 +567,8 @@ void patch_shared_cache_fast_svc() {
         }
         for (size_t i = 0; i < svc_sites.size(); ++i) {
           uint32_t b_insn = 0;
-          if (encode_b(svc_sites[i], tramp + 0x20 + i * 16, &b_insn)) {
-            word_patches.emplace_back(svc_sites[i], b_insn);
+          if (encode_b(svc_sites[i].pc, svc_sites[i].entry, &b_insn)) {
+            word_patches.emplace_back(svc_sites[i].pc, b_insn);
             ++total_svc;
           }
         }
@@ -825,17 +861,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
               uint64_t nw = filesize / 4;
-              std::vector<uint64_t> sites;
+              std::vector<SvcSite> sites;
               for (uint64_t k = 0; k + 1 < nw; ++k) {
-                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back(vmaddr + k * 4);
+                if (w[k] == kSvcInsn && is_safe_svc_next(w[k + 1])) sites.push_back({vmaddr + k * 4});
               }
               constexpr size_t kMaxOnePage = (vm::kPage - 0x20) / 24;
               if (!sites.empty() && sites.size() <= kMaxOnePage &&
                   emit_svc_trampoline(dyld_tramp, vm::kPage, sites)) {
                 for (size_t k = 0; k < sites.size(); ++k) {
                   uint32_t b_insn = 0;
-                  if (encode_b(sites[k], dyld_tramp + 0x20 + k * 16, &b_insn)) {
-                    *reinterpret_cast<uint32_t*>(sites[k]) = b_insn;
+                  if (encode_b(sites[k].pc, sites[k].entry, &b_insn)) {
+                    *reinterpret_cast<uint32_t*>(sites[k].pc) = b_insn;
                   }
                 }
                 __builtin___clear_cache(reinterpret_cast<char*>(vmaddr),

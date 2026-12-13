@@ -76,20 +76,26 @@ an app may run a file, and without their debug information: 11 MB more in the pa
 and the Metal bundle among the assets. Opening the app starts the host as a process of
 the app, puts the bundle into the root, and boots iOS with the options
 `scripts/boot-gpu.sh` gives it (`app/src/.../Gpu.java`). No adb, no other user, nothing
-outside the app's sandbox; the frames reach the app's window through the same relay,
-which here only connects.
+outside the app's sandbox. The app's host uses `--display direct` to pass buffers and
+release fences directly to the panel. A shell-user development host uses the relay.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with, tried first at
-the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+On SM8850 the app first tries its A840 build of Turnip when present. Other devices
+start with the system driver and can fall back to Turnip, as on the
+[Adreno 740](../docs/gpu/adreno-740-turnip.md). A successful fallback is remembered
+for the installed app and firmware. An externally supplied stock Turnip keeps the
+original selection order.
+
+The [Mesa patches](patches/mesa/) keep eligible private images compressed on the 840.
+The display reader requests CPU-readable scanout buffers because the standalone
+driver's fallback gralloc returned a pixel stride and no layout modifier on the
+Xiaomi SM8850. Turnip imports those buffers as linear when their usage confirms
+the agreement. Presentation passes the buffer and its fence to Android without
+mapping the pixels. Repeated bandwidth-tuned passes can reuse a completed sample
+when coverage and draw count are stable. The KGSL profile waits for multiple timeline
+semaphores using sync files for submitted GPU work and an eventfd for CPU
+signals or future submissions. A waiting thread can sleep until any of them
+changes. The Android regression in [timeline-wait.c](tests/timeline-wait.c)
+covers timeout, host wake, concurrent waiters and a future GPU submission.
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
@@ -204,7 +210,7 @@ Without root, `gpu-host`'s log counts the frames the window sent to the app's la
 (`the display: N frames to the app`), and `adb shell input swipe` drags
 ([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
+`gpu-host -v` logs once a second per client its calls and the GPU's time,
 and each second's frames from the compositor's swap to the window's picture (the frame hint);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
 and queues to its log. In the line of calls, `asleep for completions` is no load and no
@@ -230,7 +236,7 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 
 `--env NAME=VALUE` sets an environment variable before the library is loaded, for the
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
-one per line, which replaces the host's `-v` for that boot.
+one per line. Add `-v` there to enable command-buffer statistics for that boot.
 
 ## Finding out what happens
 

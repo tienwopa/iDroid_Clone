@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 16:28:04 +0800
+Subject: [PATCH] Runtime: avoid rescanning idle allocations for live subranges
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/src/memory.rs | 78 +++++++++++++----------
+ 1 file changed, 46 insertions(+), 32 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index f67572e0742be1dffbbd33fe38b33d8342e692f6..3284b23f86ce15343c97343468243c0f9777b251 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1342,7 +1342,11 @@ impl Pool {
+                 (self.counters).long_reuse(class == MemoryClass::Shared);
+             }
+             self.counters.carved();
+-            self.settle(&mut state, class);
++            if idle_since.is_some() {
++                self.settle(&mut state, class);
++            } else if class == MemoryClass::Private {
++                self.settle_private(&mut state);
++            }
+             // Only opening an idle allocation can consume the reserve or change its age.
+             if idle_since.is_some() || retry {
+                 self.wake_maker(&mut state);
+@@ -1490,45 +1494,49 @@ impl Pool {
+             .map(|allocation| allocation.len)
+             .sum();
+         (self.counters).long_reused_bytes(shared, reused);
+-        // The consumer's Private allocations: those holding a block it took, which no texture
+-        // block shares.
+         if class == MemoryClass::Private {
+-            let (mut held, mut placed, mut sparse_bytes, mut sparse) = (0, 0, 0, 0);
+-            // The units that hold a block, and the consumer's bytes in them: a texture block's
+-            // places count in `crate::places`, as its block fills its unit.
+-            let (mut units, mut unit_bytes) = (0, 0);
+-            for allocation in (state.allocations[index].iter())
+-                .filter(|allocation| allocation.live > 0 && allocation.unit())
+-            {
++            self.settle_private(state);
++        }
++    }
++
++    /// A change within a live allocation leaves the idle, reserve and long-reuse gauges
++    /// intact. Only the consumer's Private placement gauges track its occupied subranges.
++    fn settle_private(&self, state: &mut State) {
++        let index = MemoryClass::Private.index();
++        let (mut held, mut placed, mut sparse_bytes, mut sparse) = (0, 0, 0, 0);
++        // The units that hold a block, and the consumer's bytes in them: a texture block's
++        // places count in `crate::places`, as its block fills its unit.
++        let (mut units, mut unit_bytes) = (0, 0);
++        for allocation in state.allocations[index].iter().filter(|a| a.live > 0) {
++            if allocation.unit() {
+                 units += 1;
+                 if !allocation.texture {
+                     unit_bytes += allocation.placed;
+                 }
+             }
+-            for allocation in (state.allocations[index].iter())
+-                .filter(|allocation| allocation.live > 0 && !allocation.texture)
+-            {
+-                held += allocation.len;
+-                placed += allocation.placed;
+-                if allocation.placed < allocation.len / SPARSE {
+-                    sparse_bytes += allocation.len;
+-                    sparse += 1;
+-                }
++            if allocation.texture {
++                continue;
+             }
+-            let counters = &self.counters;
+-            counters.set(Gauge::PrivateTakeHeldBytes, held);
+-            counters.set(Gauge::PrivateTakeBytes, placed);
+-            counters.set(Gauge::PrivateTakeSparseBytes, sparse_bytes);
+-            counters.set(Gauge::PrivateTakeSparseAllocations, sparse);
+-            counters.set(Gauge::PrivateUnits, units);
+-            let was = state.unit_take_bytes;
+-            if unit_bytes > was {
+-                counters.rise_by(Gauge::PrivateUnitUsedBytes, unit_bytes - was);
+-            } else {
+-                counters.fall_by(Gauge::PrivateUnitUsedBytes, was - unit_bytes);
++            held += allocation.len;
++            placed += allocation.placed;
++            if allocation.placed < allocation.len / SPARSE {
++                sparse_bytes += allocation.len;
++                sparse += 1;
+             }
+-            state.unit_take_bytes = unit_bytes;
+         }
++        let counters = &self.counters;
++        counters.set(Gauge::PrivateTakeHeldBytes, held);
++        counters.set(Gauge::PrivateTakeBytes, placed);
++        counters.set(Gauge::PrivateTakeSparseBytes, sparse_bytes);
++        counters.set(Gauge::PrivateTakeSparseAllocations, sparse);
++        counters.set(Gauge::PrivateUnits, units);
++        let was = state.unit_take_bytes;
++        if unit_bytes > was {
++            counters.rise_by(Gauge::PrivateUnitUsedBytes, unit_bytes - was);
++        } else {
++            counters.fall_by(Gauge::PrivateUnitUsedBytes, was - unit_bytes);
++        }
++        state.unit_take_bytes = unit_bytes;
+     }
+ 
+     /// The idle rule for `class` at `now` ([`host_time`](crate::host_time)): its next allocation
+@@ -1556,11 +1564,13 @@ impl Pool {
+         self.counters.fall_by(class.placed_gauge(), memory.len);
+         let mut state = self.lock();
+         let mut wake = std::mem::take(&mut state.failed[class.index()]);
++        let mut became_idle = false;
+         if let Some(allocation) = state.find(class, memory.memory) {
+             allocation.free.give(memory.base, memory.len);
+             allocation.live -= 1;
+             allocation.placed -= memory.len;
+             if allocation.live == 0 {
++                became_idle = true;
+                 wake = true;
+                 allocation.texture = false;
+                 // Its idle time starts now, however long ago the block was released.
+@@ -1572,7 +1582,11 @@ impl Pool {
+         }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         state.returned.insert(memory.id);
+-        self.settle(&mut state, class);
++        if became_idle {
++            self.settle(&mut state, class);
++        } else if class == MemoryClass::Private {
++            self.settle_private(&mut state);
++        }
+         if wake {
+             self.wake_maker(&mut state);
+         }

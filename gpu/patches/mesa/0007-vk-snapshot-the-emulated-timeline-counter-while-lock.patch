@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 17:13:30 +0800
+Subject: [PATCH] vk: snapshot the emulated timeline counter while locked
+
+Queue completion and host signals advance highest_past with the state mutex held. Read its collected value under the same lock when answering a concurrent counter query.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@localhost>
+---
+ src/vulkan/runtime/vk_sync_timeline.c | 9 +++------
+ 1 file changed, 3 insertions(+), 6 deletions(-)
+
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 497485be5003a917a77904a46f822aedc8a73593..220f941940a4aa14ac55fe0a1a711a76324a1800 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -532,14 +532,11 @@ vk_sync_timeline_get_value(struct vk_device *device,
+ 
+    mtx_lock(&state->mutex);
+    VkResult result = vk_sync_timeline_gc_locked(device, state, true);
++   if (result == VK_SUCCESS)
++      *value = state->highest_past;
+    mtx_unlock(&state->mutex);
+ 
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+-   *value = state->highest_past;
+-
+-   return VK_SUCCESS;
++   return result;
+ }
+ 
+ static VkResult

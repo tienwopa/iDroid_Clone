@@ -57,13 +57,15 @@ bool present() { return false; }
 bool kept_from_here() { return false; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
-int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
+int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, std::string_view, uint64_t,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
 void event_signal(uint64_t, uint64_t) {}
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+bool can_submit_frame() { return false; }
+bool submit_frame(uint32_t, uint64_t, uint64_t, FrameEvent, FrameEvent, uint64_t*) { return false; }
 }  // namespace gpu
 
 namespace hostlink {
@@ -85,7 +87,7 @@ namespace iosurface {
 bool hold(uint32_t, Props*, void**) { return false; }
 void unhold(uint32_t) {}
 void cpu_reads(uint32_t) {}
-int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
+int32_t method(uint32_t, const std::vector<uint64_t>&, std::string_view, const Props*,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface

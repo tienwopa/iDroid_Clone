@@ -2,6 +2,7 @@
 
 #include "iosurface.h"
 
+#include <condition_variable>
 #include <mutex>
 #include <new>
 
@@ -15,6 +16,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,6 +25,7 @@
 #include "log.h"
 #include "path.h"
 #include "shm.h"
+#include "surface_ranges.h"
 #include "vm.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -63,6 +66,10 @@ struct Surface {
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
+  bool wrapped;
+  uint16_t id_hint[kMaxSurfaces];  // always validate against the slot's full ID
+  std::atomic<bool> ranges_dirty;
+  SurfaceRanges<kMaxSurfaces> ram;
   Surface s[kMaxSurfaces];
 };
 
@@ -71,50 +78,65 @@ Table* g;
 // This process's mappings (g_local_lock: its threads make and drop them at the same time,
 // the one that shows the display's swaps among them).
 struct Local {
-  uint32_t id;
   uint64_t addr, len;
   int refs;
   bool in_ram;
   uint64_t ram_at;
 };
 std::mutex g_local_lock;
-std::vector<Local> g_local;
+std::unordered_map<uint32_t, Local> g_local;
+std::condition_variable g_local_changed;
+unsigned g_mapping_ops = 0;  // first mappings and last unmaps in progress, for fork/exec
 
 void file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u", path::shm_dir(), id);
 }
 
-Surface* find(uint32_t id) {
-  for (auto& s : g->s)
-    if (s.used && !s.dying && s.id == id) return &s;
+Surface* by_id(uint32_t id) {
+  auto& hint = g->id_hint[id % kMaxSurfaces];
+  Surface* s = &g->s[hint];
+  if (s->used && s->id == id) return s;
+  for (auto& candidate : g->s) {
+    if (candidate.used && candidate.id == id) {
+      hint = static_cast<uint16_t>(&candidate - g->s);
+      return &candidate;
+    }
+  }
   return nullptr;
 }
 
-// Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
-bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
-  // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-  static thread_local std::vector<std::pair<uint64_t, uint64_t>> taken;
-  taken.clear();
-  for (const auto& s : g->s)
-    if (s.used && s.in_ram) taken.emplace_back(s.ram_at, s.ram_len);
-  std::sort(taken.begin(), taken.end());
-  uint64_t from = 0;
-  for (const auto& [start, bytes] : taken) {
-    if (start >= from && start - from >= len) break;
-    if (start + bytes > from) from = start + bytes;
-  }
-  if (from > size || len > size - from) return false;
-  *at = from;
-  return true;
+Surface* find(uint32_t id) {
+  Surface* s = by_id(id);
+  return s && !s->dying ? s : nullptr;
 }
 
-// This process's mapping of surface id, as it is now.
+// shm::Lock can recover after its owner dies. The used bit publishes a
+// complete slot; the ordered index can always be rebuilt from those slots.
+void recover_ranges() {
+  if (!g->ranges_dirty.load(std::memory_order_acquire)) return;
+  g->ram.count = 0;
+  for (const auto& s : g->s) {
+    if (s.used && s.in_ram) g->ram.add(s.ram_at, s.ram_len);
+  }
+  g->ranges_dirty.store(false, std::memory_order_release);
+}
+
+// An entry with no address is being mapped or unmapped. Only callers of this ID
+// wait for that operation. Re-find the iterator after each wait (the map can grow).
+auto find_local(uint32_t id, std::unique_lock<std::mutex>& hold) {
+  for (;;) {
+    auto it = g_local.find(id);
+    if (it == g_local.end() || it->second.addr) return it;
+    g_local_changed.wait(hold);
+  }
+}
+
 bool local(uint32_t id, Local* out) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { *out = l; return true; }
-  return false;
+  std::unique_lock<std::mutex> hold(g_local_lock);
+  auto it = find_local(id, hold);
+  if (it == g_local.end()) return false;
+  *out = it->second;
+  return true;
 }
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -153,12 +175,8 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return min_extent <= size;
 }
 
-// Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
-// its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { l.refs++; *out = l; return true; }
+// Map its own file, or the part of the GPU's surface RAM beginning at ram_at.
+bool map_surface(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram, uint64_t ram_at) {
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
@@ -188,20 +206,43 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
-  g_local.push_back({id, addr, len, 1, in_ram, ram_at});
-  *out = g_local.back();
+  *out = {addr, len, 1, in_ram, ram_at};
   return true;
 }
 
-void detach(uint32_t id) {
-  std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
-    return;
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+  std::unique_lock<std::mutex> hold(g_local_lock);
+  auto it = find_local(id, hold);
+  if (it != g_local.end()) {
+    ++it->second.refs;
+    *out = it->second;
+    return true;
   }
+  g_local.try_emplace(id);
+  ++g_mapping_ops;
+  hold.unlock();
+  bool mapped = map_surface(id, alloc_size, create, out, in_ram, ram_at);
+  hold.lock();
+  if (mapped) g_local.find(id)->second = *out;
+  else g_local.erase(id);
+  --g_mapping_ops;
+  g_local_changed.notify_all();
+  return mapped;
+}
+
+void detach(uint32_t id) {
+  std::unique_lock<std::mutex> hold(g_local_lock);
+  auto it = find_local(id, hold);
+  if (it == g_local.end() || --it->second.refs > 0) return;
+  const Local last = it->second;
+  it->second.addr = 0;
+  ++g_mapping_ops;
+  hold.unlock();
+  vm::release(last.addr, last.len);
+  hold.lock();
+  g_local.erase(id);
+  --g_mapping_ops;
+  g_local_changed.notify_all();
 }
 
 void drop_global(uint32_t id) {
@@ -237,8 +278,14 @@ void drop_global(uint32_t id) {
   if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  Surface* s = by_id(id);
+  if (s && s->dying) {
+    recover_ranges();
+    g->ranges_dirty.exchange(true, std::memory_order_acq_rel);
+    g->ram.remove(s->ram_at);
+    s->used = false;
+    g->ranges_dirty.store(false, std::memory_order_release);
+  }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -413,15 +460,25 @@ static std::atomic<uint32_t> g_fails_logged{0};
 static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void reset() {
-  new (&g_local_lock) std::mutex();
+  std::unique_lock<std::mutex> hold(g_local_lock);
+  g_local_changed.wait(hold, [] { return g_mapping_ops == 0; });
   g_local.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
 
+void before_fork() {
+  std::unique_lock<std::mutex> hold(g_local_lock);
+  g_local_changed.wait(hold, [] { return g_mapping_ops == 0; });
+  hold.release();  // keep the index stable until fork has taken its snapshot
+}
+
+void after_fork(bool child) {
+  if (child) new (&g_local_changed) std::condition_variable();  // waiters stayed in the parent
+  g_local_lock.unlock();
+}
+
 void reset_after_fork() {
-  // Held, perhaps, by a thread of the parent's that is not here.
-  new (&g_local_lock) std::mutex();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
@@ -446,7 +503,7 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
        n == limit ? " (no more of these from this process)" : "");
 }
 
-int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
+int32_t method(uint32_t selector, const std::vector<uint64_t>& in, std::string_view struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
@@ -473,11 +530,24 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
         for (auto& s : g->s)
           if (!s.used) {
-            id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            do {
+              if (!g->next_id) { g->next_id = 1; g->wrapped = true; }
+              id = g->next_id++;
+            } while (g->wrapped && by_id(id));
+            if (in_ram) {
+              recover_ranges();
+              in_ram = g->ram.room(ram_len, ram_size, ram_at);
+            }
+            if (in_ram) {
+              g->ranges_dirty.exchange(true, std::memory_order_acq_rel);
+              g->ram.add(ram_at, ram_len);
+            }
+            s = {false, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            g->id_hint[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
+            __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
+            if (in_ram) g->ranges_dirty.store(false, std::memory_order_release);
             break;
           }
       }

@@ -1,0 +1,431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 16:10:23 +0800
+Subject: [PATCH] Runtime: choose attachment feedback per draw on dynamic-state
+ devices
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Pending
+---
+ crates/metal2vulkan-runtime/README.md         | 10 ++--
+ crates/metal2vulkan-runtime/src/device.rs     | 14 +++--
+ crates/metal2vulkan-runtime/src/floor.rs      | 16 ++++++
+ crates/metal2vulkan-runtime/src/render.rs     | 13 ++---
+ .../src/render_encoder.rs                     | 20 ++++++++
+ .../metal2vulkan-runtime/src/tests/device.rs  |  9 ++++
+ crates/metal2vulkan-runtime/src/tests/draw.rs | 51 ++++++-------------
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 19 ++++---
+ 8 files changed, 92 insertions(+), 60 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 23ae3f369de5fc4a27f8d8ed1ea2164dd107763f..9c9f1d1487eb9260c4d521608d8fcb8377ca4232 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -6277,12 +6277,10 @@ cache is answered compile-required on both.
+   viewport index is not built. A mesh state lowers none of its functions apart from its compile,
+   so its fragment function, from its AIR, is taken to read `[[position]]`'s z or w, and its draws
+   under such a range are refused with or without a depth attachment.
+-- On a device with the attachment feedback loop, every pipeline of a state whose functions can
+-  read a texture takes the loop's colour flag, whether or not a draw hands it an attachment of
+-  its pass, and one whose functions read none takes no flag. What the flag costs a draw that reads
+-  no attachment, and what leaving it off saves, is not measured on a tile-based phone GPU (no such
+-  device in the lab). On the M3 Max under KosmicKrisp the flag has no effect: KosmicKrisp reads no
+-  pipeline's feedback-loop state.
++- A device with `VK_EXT_attachment_feedback_loop_dynamic_state` and its feature sets color
++  feedback when a draw samples its own attachment through the feedback layout. A read beyond
++  the bound slots or generated commands with a texture-reading function keep feedback enabled.
++  A device with only the layout extension uses the static color flag on texture-reading pipelines.
+ - A draw that reads its own pass's attachment through an argument buffer or a resource ID reads a
+   descriptor whose layout differs from the image's, which Vulkan leaves undefined
+   (`VUID-vkCmdDraw-imageLayout-00344`); such draws count in
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..1bea6d6f430a1242421ba82520e7ef90ef9856a0 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -279,10 +279,10 @@ pub(crate) struct Core {
+     /// the GPU's clock read with the host's.
+     pub(crate) calibrated: Option<ash::ext::calibrated_timestamps::Device>,
+     /// Device creation enabled the attachment feedback loop (`floor::Capabilities::feedback_loop`):
+-    /// a draw reads an attachment of its pass with the image in the feedback layout, through a
+-    /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
+-    /// at the state's make (`crate::render::Draws::reads_textures`).
++    /// a draw can read an attachment of its pass with the image in the feedback layout.
+     pub(crate) feedback_loop: bool,
++    /// Enables feedback per draw. Without it a texture-reading pipeline takes the static flag.
++    pub(crate) feedback_dynamic: Option<ash::ext::attachment_feedback_loop_dynamic_state::Device>,
+     /// `floor::Capabilities::raster_order`: a pass of the own inputs form takes the
+     /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
+     /// so a draw's reads answer its own earlier fragments as Metal's do.
+@@ -693,6 +693,7 @@ impl Device {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut feedback_dynamic,
+             mut divisor,
+             mut raster_order,
+             mut border_swizzle,
+@@ -755,6 +756,9 @@ impl Device {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if enabled(ash::ext::attachment_feedback_loop_dynamic_state::NAME) {
++            features = features.push_next(&mut feedback_dynamic);
++        }
+         if capabilities.raster_order {
+             features = features.push_next(&mut raster_order);
+         }
+@@ -921,6 +925,9 @@ impl Device {
+         let mesh = (capabilities.extensions)
+             .contains(&ash::ext::mesh_shader::NAME)
+             .then(|| ash::ext::mesh_shader::Device::new(vk_instance, &device));
++        let feedback_dynamic = (capabilities.extensions)
++            .contains(&ash::ext::attachment_feedback_loop_dynamic_state::NAME)
++            .then(|| ash::ext::attachment_feedback_loop_dynamic_state::Device::new(vk_instance, &device));
+         let sample_locations = (capabilities.extensions)
+             .contains(&ash::ext::sample_locations::NAME)
+             .then(|| {
+@@ -1031,6 +1038,7 @@ impl Device {
+             ticks,
+             calibrated,
+             feedback_loop: capabilities.feedback_loop,
++            feedback_dynamic,
+             raster_order: capabilities.raster_order,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..7a003a3c065fbdd627833c0b85035631a755c9e2 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -460,6 +460,8 @@ pub struct Features {
+     /// `VK_EXT_attachment_feedback_loop_layout`: read where the device lists it, and enabled where
+     /// the device reads attachments through the feedback loop alone.
+     pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
++    /// Lets the encoder set color feedback from a draw's bound resources.
++    pub feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
+     /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
+     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
+     /// device lists one of them, and then only the step-rate feature.
+@@ -1462,6 +1464,7 @@ unsafe fn query(
+         let robustness2_listed = listed(ash::ext::robustness2::NAME);
+         let portability_listed = listed(ash::khr::portability_subset::NAME);
+         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
++        let feedback_dynamic_listed = listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+         let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
+@@ -1488,6 +1491,7 @@ unsafe fn query(
+             robustness2,
+             portability,
+             feedback_loop,
++            feedback_dynamic,
+             divisor,
+             raster_order,
+             border_swizzle,
+@@ -1530,6 +1534,9 @@ unsafe fn query(
+         if feedback_loop_listed {
+             features = features.push_next(&mut *feedback_loop);
+         }
++        if feedback_dynamic_listed {
++            features = features.push_next(&mut *feedback_dynamic);
++        }
+         if divisor_listed {
+             features = features.push_next(&mut *divisor);
+         }
+@@ -1582,6 +1589,7 @@ unsafe fn query(
+         robustness2.p_next = std::ptr::null_mut();
+         portability.p_next = std::ptr::null_mut();
+         feedback_loop.p_next = std::ptr::null_mut();
++        feedback_dynamic.p_next = std::ptr::null_mut();
+         divisor.p_next = std::ptr::null_mut();
+         raster_order.p_next = std::ptr::null_mut();
+         border_swizzle.p_next = std::ptr::null_mut();
+@@ -1715,6 +1723,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     let attachment_reads = true;
+     let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++    let dynamic = ash::ext::attachment_feedback_loop_dynamic_state::NAME;
++    let feedback_dynamic = feedback_loop
++        && listed(dynamic)
++        && reported.feedback_dynamic.attachment_feedback_loop_dynamic_state == vk::TRUE;
++    if feedback_dynamic {
++        features.feedback_dynamic.attachment_feedback_loop_dynamic_state = vk::TRUE;
++    }
+     if feedback_loop {
+         for feature in ATTACHMENT_READS {
+             *(feature.field)(&mut features) = vk::TRUE;
+@@ -1808,6 +1823,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             )
+             .chain(CALIBRATION_EXTENSIONS.iter().filter(|_| calibrates))
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
++            .chain(feedback_dynamic.then_some(&dynamic))
+             .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b082a777beefc01af2771dda6e4cab9af9b69ce5..d2c51947d363a00aebeb856e028eccbb0494a755 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -465,14 +465,8 @@ pub(crate) struct RenderCompiled {
+     stages: Vec<Module>,
+     /// The fixed-function state every `VkPipeline` of the content takes.
+     fixed: Fixed,
+-    /// The create flags every `VkPipeline` of the content takes: the attachment feedback loop's
+-    /// colour flag (`VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`) where device
+-    /// creation enabled the loop (`Core::feedback_loop`) and a function of the content can read a
+-    /// texture ([`Draws::reads_textures`]), none otherwise. A state is made before any draw binds
+-    /// its textures, and which texture a draw binds decides whether it reads an attachment of its
+-    /// pass, so every pipeline of a content that can read one takes it from its make, and no draw
+-    /// makes a pipeline for the loop; a draw that reads none is valid with it. A content that can
+-    /// read no texture never reads an attachment other than as one.
++    /// On a device with static feedback, the color feedback flag if a function can read a
++    /// texture. Dynamic feedback is set from the bound resources when recording a draw.
+     pub(crate) flags: vk::PipelineCreateFlags,
+     /// The content's `VkPipeline`s of [`stages`](Self::stages).
+     cells: Cells,
+@@ -2401,7 +2395,7 @@ impl RenderCompiled {
+             pass,
+             stages,
+             fixed,
+-            flags: match core.feedback_loop && draws.reads_textures() {
++            flags: match core.feedback_loop && core.feedback_dynamic.is_none() && draws.reads_textures() {
+                 true => vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT,
+                 false => vk::PipelineCreateFlags::empty(),
+             },
+@@ -2967,6 +2961,7 @@ impl RenderCompiled {
+                 ))
+         };
+         let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(assembled))
++            .chain(core.feedback_dynamic.as_ref().map(|_| vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT))
+             .chain(
+                 fixed
+                     .discard
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..8998511236484e466780b63b58b2f0d227229e33 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -983,6 +983,8 @@ pub struct RenderCommandEncoder {
+     inputs: Option<vk::DescriptorSet>,
+     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
+     inputs_bound: bool,
++    /// Last color feedback state recorded in this command buffer by this encoder.
++    feedback_color: Option<bool>,
+     /// What a draw of the pipeline state reaches of the bound resources.
+     facts: Facts,
+     /// The `use_resource` declarations.
+@@ -1085,6 +1087,7 @@ impl CommandBuffer {
+                     in_place_first_pending: true,
+                     inputs: None,
+                     inputs_bound: false,
++                    feedback_color: None,
+                     facts: Facts::default(),
+                     declared: Declarations::default(),
+                     push: Vec::new(),
+@@ -3986,6 +3989,12 @@ impl RenderCommandEncoder {
+             true => Some(self.attachment_reads(draws)?),
+             false => None,
+         };
++        // An unbound read or a generated command can choose a texture outside our slot
++        // tables. Keep the static path's permission on those draws. For bound slots the
++        // same check that moves the image into the feedback layout settles the read.
++        let feedback_color = draws.reads_unbound
++            || (executes && draws.reads_textures())
++            || reads.as_ref().is_some_and(|found| found.reads);
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -4352,6 +4361,17 @@ impl RenderCommandEncoder {
+                     core.device.cmd_set_rasterizer_discard_enable(command, true);
+                 }
+             }
++            if let Some(dynamic) = &core.feedback_dynamic {
++                if bind || first || self.feedback_color != Some(feedback_color) {
++                    let aspects = if feedback_color {
++                        vk::ImageAspectFlags::COLOR
++                    } else {
++                        vk::ImageAspectFlags::empty()
++                    };
++                    (dynamic.fp().cmd_set_attachment_feedback_loop_enable_ext)(command, aspects);
++                }
++                self.feedback_color = (!commands).then_some(feedback_color);
++            }
+             self.record_state((!mesh).then_some((topology, restart)), hidden);
+             // A mode's query begins at its first draw, after what that draw ended the rendering
+             // to record first: the command buffer is inside the pass's rendering, and keeps the
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 2dfa9ad422e8f757bc7ed9e11217b7e20f8a7fa6..58567e192495757ae3bbbff48cc183a069647410 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -545,10 +545,19 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+                 .copied()
+                 .filter(|&name| lists(name)),
+         );
++        if device.core().calibrated.is_some() {
++            expected.extend(floor::CALIBRATION_EXTENSIONS);
++        }
+         // The attachment reads' extensions, where device creation took them.
+         if device.core().feedback_loop {
+             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
+         }
++        if device.core().feedback_dynamic.is_some() {
++            expected.push(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
++        }
++        if device.core().raster_order {
++            expected.extend(floor::RASTER_ORDER_EXTENSIONS);
++        }
+         // The border swizzle's, where the device reports it from the image.
+         if from_image {
+             expected.extend(floor::BORDER_SWIZZLE_EXTENSIONS);
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index c8a6d776809875a0906a60fd72fe18ce93286a7b..8cc5caac4bc3235db4e05a373578957978186b89 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4056,20 +4056,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         });
+     }
+ 
+-    /// Where device creation enabled the attachment feedback loop, a render state makes every
+-    /// pipeline with the loop's colour flag
+-    /// (`VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`) at its make where one of its
+-    /// functions can read a texture, and with no flag where none can: no draw makes a pipeline for
+-    /// the loop. In an ordinary pass, a state whose fragment function reads no texture draws with
+-    /// its pipeline made with no flag, and one whose fragment function reads a texture, there one
+-    /// no attachment of the pass renders, with its pipeline made with the flag. In a pass that
+-    /// draws blue over its target, then, after a memory barrier, each pixel read plus green, the
+-    /// reading draw makes no pipeline and waits for none (`Metrics::pipelines_created`,
+-    /// `Metrics::first_use_waits`), and a second such pass likewise; every pixel reads blue plus
+-    /// green each time, and each reading draw counts one in `Metrics::attachment_loop_reads`. A
+-    /// device without the loop makes every pipeline with no flag and reads through a copy.
++    /// A texture-reading pipeline uses dynamic feedback when available and the static flag
++    /// otherwise. Ordinary sampling and a real attachment read make no extra pipeline at draw
++    /// time; the latter must read the blue painted by the previous draw.
+     #[test]
+-    fn every_device_flags_a_pipeline_for_the_loop_at_its_make_where_its_fragment_reads_a_texture() {
++    fn fragment_texture_reads_use_the_devices_feedback_state_without_an_extra_pipeline() {
+         use ash::vk;
+         let Some(library) = examples() else {
+             return;
+@@ -4089,9 +4080,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 let flagged = (made.iter()).filter(|f| f.contains(loop_flag)).count();
+                 (made.len() - flagged, flagged)
+             };
+-            // The reading state's one pipeline takes the loop's flag where the device has the
+-            // loop; the plain state's takes none.
+-            let made = ((1, 0), if looped { (0, 1) } else { (1, 0) });
++            // Only a static-feedback device needs the flag on the reading state.
++            let flagged = looped && device.core().feedback_dynamic.is_none();
++            let made = ((1, 0), if flagged { (0, 1) } else { (1, 0) });
+             let mut buffers = Buffers::new(&device);
+             // Three triangles over the whole target, their colors none, blue and green.
+             let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+@@ -4173,26 +4164,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                      loop's, the loop {looped}"
+                 );
+             }
+-            match looped {
+-                true => println!(
+-                    "{name}: the reading state's pipeline made with the loop's flag at its make, \
+-                     the plain state's with none; no draw made a pipeline"
+-                ),
+-                false => println!("{name}: no feedback loop; every render pipeline with no flag"),
+-            }
++            println!("{name}: texture sampling and attachment feedback passed, static flag {flagged}");
+         });
+     }
+ 
+-    /// Where device creation enabled the attachment feedback loop, a state whose vertex function
+-    /// reads a texture makes its pipeline with the loop's colour flag at its make, though its
+-    /// fragment function reads none: a draw may hand any function that reads a texture the
+-    /// attachment its pass renders. Its draw over a texture no attachment of the pass renders
+-    /// reads that texture's blue into every pixel. A draw that hands the vertex function the
+-    /// attachment its pass renders is refused on every device, `Gap::Draw { AttachmentRead }`:
+-    /// only a fragment function reads an attachment of its pass through a texture. A device
+-    /// without the loop makes the pipeline with no flag.
++    /// A vertex texture samples another image; binding the render target there is refused.
++    /// Only devices that need the static feedback flag put it on this pipeline.
+     #[test]
+-    fn every_device_flags_a_pipeline_for_the_loop_at_its_make_where_its_vertex_reads_a_texture() {
++    fn vertex_texture_reads_use_the_devices_feedback_state_and_refuse_attachment_reads() {
+         use ash::vk;
+         let Some(library) = library(&fixtures_dir().join("examples/icb_direct_arguments.ll"))
+         else {
+@@ -4207,7 +4186,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         d.fragment = Some(function("plain_fragment"));
+         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+         each_device("vertex_loop_flags", |name, _, device| {
+-            let looped = device.core().feedback_loop;
++            let static_loop = device.core().feedback_loop && device.core().feedback_dynamic.is_none();
+             (device.grant_indices(IndexClass::Texture, 4096, 4))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let reading = state(name, &device, &d);
+@@ -4216,9 +4195,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             let flagged = (made.iter()).filter(|f| f.contains(loop_flag)).count();
+             assert_eq!(
+                 (made.len() - flagged, flagged),
+-                if looped { (0, 1) } else { (1, 0) },
++                if static_loop { (0, 1) } else { (1, 0) },
+                 "{name}: the state's pipelines with no flag and with the loop's at its make, the \
+-                 loop {looped}"
++                 loop {static_loop}"
+             );
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+             let tint = readable(&device, PixelFormat::RGBA8Unorm, 1, 4097);
+@@ -4274,7 +4253,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             encoder.end_encoding();
+             run(name, &command_buffer);
+             println!(
+-                "{name}: the vertex-reading state's pipeline made with the loop's flag {looped} at \
++                "{name}: the vertex-reading state's pipeline made with the loop's flag {static_loop} at \
+                  its make; its read of its pass's attachment refused"
+             );
+         });
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index aab6ed217cf7575c9df46de3878c698432b8cd0d..a242812b91964abb01dfb6e32a383bd171428721 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2024,8 +2024,7 @@ fn a_run_time_texel_offset_is_the_sample_s_operand_where_maintenance8_is_reporte
+ /// Every device at the floor reads attachments, whose limits hold the sampled-texture array's
+ /// second elements: through the attachment feedback loop where it lists
+ /// `VK_EXT_attachment_feedback_loop_layout` and reports its feature, which device creation then
+-/// enables, with no other extension (its dynamic state is never enabled, listed or not), and
+-/// through a copy of the image where it does not, enabling neither.
++/// enables. Dynamic feedback additionally requires its own extension and feature.
+ #[test]
+ fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhere() {
+     let looped = |device: &mut Queried| {
+@@ -2071,10 +2070,14 @@ fn the_attachment_reads_take_the_feedback_loop_where_reported_and_a_copy_elsewhe
+     device.extensions.push(dynamic.to_owned());
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(capabilities.feedback_loop);
+-    assert!(
+-        !capabilities.extensions.contains(&dynamic),
+-        "the loop's dynamic state is never enabled"
+-    );
++    assert!(!capabilities.extensions.contains(&dynamic));
++    device.features.feedback_dynamic.attachment_feedback_loop_dynamic_state = vk::TRUE;
++    let capabilities = decide(&device).expect("the layout and its dynamic state");
++    assert!(capabilities.extensions.contains(&dynamic));
++    assert_eq!(capabilities.features.feedback_dynamic.attachment_feedback_loop_dynamic_state, vk::TRUE);
++    device.features.feedback_loop.attachment_feedback_loop_layout = vk::FALSE;
++    let capabilities = decide(&device).expect("a device without the layout feature");
++    assert!(!capabilities.extensions.contains(&dynamic));
+ }
+ 
+ /// A set layout the created device does not support is named by its set.
+@@ -2534,6 +2537,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+             mut robustness2,
+             mut portability,
+             mut feedback_loop,
++            mut feedback_dynamic,
+             mut raster_order,
+             mut divisor,
+             mut border_swizzle,
+@@ -2577,6 +2581,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
+         if capabilities.feedback_loop {
+             features = features.push_next(&mut feedback_loop);
+         }
++        if enabled(ash::ext::attachment_feedback_loop_dynamic_state::NAME) {
++            features = features.push_next(&mut feedback_dynamic);
++        }
+         if capabilities.raster_order {
+             features = features.push_next(&mut raster_order);
+         }

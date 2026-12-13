@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 14:55:42 +0800
+Subject: [PATCH] tu: block A840 timeline wait-any on KGSL fences and host
+ notifications
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Inappropriate [iDroid A840 profile]
+---
+ src/freedreno/vulkan/tu_knl_kgsl.cc   |   3 +
+ src/vulkan/runtime/vk_sync_timeline.c | 169 ++++++++++++++++++++++++++
+ src/vulkan/runtime/vk_sync_timeline.h |  10 ++
+ 3 files changed, 182 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index dcd675a8d90ff34d2c384526728c77cd5a0dc8b2..ad96f25659881aee045f6a7f70e0a9d83e4fba70 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -2277,6 +2277,9 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   if (device->idroid_a840)
++      device->timeline_type.sync.wait_many = vk_sync_timeline_wait_many_fd;
++
+    list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+ 
+    return VK_SUCCESS;
+diff --git a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+index 4df11d81bdab849f572cb533437e06bd55bfc8dd..497485be5003a917a77904a46f822aedc8a73593 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -24,6 +24,12 @@
+ #include "vk_sync_timeline.h"
+ 
+ #include <inttypes.h>
++#ifdef __linux__
++#include <errno.h>
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++#endif
+ 
+ #include "util/os_time.h"
+ #include "util/timespec.h"
+@@ -126,6 +132,9 @@ vk_sync_timeline_init(struct vk_device *device,
+    state->highest_past = state->highest_pending = initial_value;
+    list_inithead(&state->pending_points);
+    list_inithead(&state->free_points);
++#ifdef __linux__
++   list_inithead(&state->fd_waiters);
++#endif
+ 
+    p_atomic_set(&state->refcount, 1);
+ 
+@@ -374,6 +383,37 @@ vk_sync_timeline_gc_locked(struct vk_device *device,
+    return VK_SUCCESS;
+ }
+ 
++/* One private eventfd per wait call, shared by that call's registrations.
++ * Holding state->mutex for both registration and notification closes the
++ * race between testing the value and going to sleep. */
++#ifdef __linux__
++struct timeline_fd_waiter {
++   struct list_head link;
++   struct vk_sync_timeline_state *state;
++   uint64_t value;
++   int fd;
++};
++#endif
++
++static void
++notify_fd_waiters(struct vk_sync_timeline_state *state)
++{
++#ifdef __linux__
++   list_for_each_entry_safe(struct timeline_fd_waiter, w, &state->fd_waiters, link) {
++      if (w->value > state->highest_pending)
++         continue;
++      list_delinit(&w->link);
++      uint64_t one = 1;
++      ssize_t ret;
++      do {
++         ret = write(w->fd, &one, sizeof(one));
++      } while (ret < 0 && errno == EINTR);
++      /* A nonblocking eventfd at saturation is already readable. */
++      assert(ret == sizeof(one) || (ret < 0 && errno == EAGAIN));
++   }
++#endif
++}
++
+ VkResult
+ vk_sync_timeline_point_install(struct vk_device *device,
+                                struct vk_sync_timeline_point *point)
+@@ -392,6 +432,7 @@ vk_sync_timeline_point_install(struct vk_device *device,
+    point->pending = true;
+    list_addtail(&point->link, &state->pending_points);
+ 
++   notify_fd_waiters(state);
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+ 
+    mtx_unlock(&state->mutex);
+@@ -460,6 +501,7 @@ vk_sync_timeline_signal_locked(struct vk_device *device,
+    assert(state->highest_pending == state->highest_past);
+    state->highest_pending = state->highest_past = value;
+ 
++   notify_fd_waiters(state);
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+@@ -514,6 +556,8 @@ vk_sync_timeline_wait_locked(struct vk_device *device,
+     * time point pending that's at least as high as wait_value.
+     */
+    while (state->highest_pending < wait_value) {
++      if (abs_timeout_ns == 0)
++         return VK_TIMEOUT;
+       int ret = u_cnd_monotonic_timedwait(&state->cond, &state->mutex,
+                                           &abs_timeout_ts);
+       if (ret == thrd_timedout)
+@@ -575,6 +619,131 @@ vk_sync_timeline_wait(struct vk_device *device,
+    return result;
+ }
+ 
++#ifdef __linux__
++/* Return SUCCESS for an already satisfied wait, NOT_READY when armed.
++ * A duplicated sync file outlives the point reference used to export it. */
++static VkResult
++timeline_arm_fd(struct vk_device *device, const struct vk_sync_wait *wait,
++                enum vk_sync_wait_flags flags, int wake_fd,
++                struct timeline_fd_waiter *watch, struct pollfd *fence)
++{
++   struct vk_sync_timeline_state *state = to_vk_sync_timeline_state(wait->sync);
++   struct vk_sync_timeline_point *point = NULL;
++   mtx_lock(&state->mutex);
++   VkResult result = vk_sync_timeline_get_point_locked(device, state, wait->wait_value, &point);
++   if (result == VK_NOT_READY) {
++      watch->state = state;
++      watch->fd = wake_fd;
++      watch->value = wait->wait_value;
++      list_addtail(&watch->link, &state->fd_waiters);
++   }
++   mtx_unlock(&state->mutex);
++   if (!point)
++      return result;
++
++   if (!(flags & VK_SYNC_WAIT_PENDING)) {
++      result = vk_sync_export_sync_file(device, &point->sync, &fence->fd);
++      if (result == VK_SUCCESS && fence->fd >= 0)
++         result = VK_NOT_READY;
++   }
++   vk_sync_timeline_point_unref(device, point);
++   return result;
++}
++
++VkResult
++vk_sync_timeline_wait_many_fd(struct vk_device *device, uint32_t count,
++                             const struct vk_sync_wait *waits,
++                             enum vk_sync_wait_flags flags, uint64_t deadline)
++{
++   bool any = flags & VK_SYNC_WAIT_ANY;
++   flags &= ~VK_SYNC_WAIT_ANY;
++   for (uint32_t i = 0; i < count; i++) {
++      VkResult r = vk_sync_timeline_wait(device, waits[i].sync, waits[i].wait_value,
++                                         flags, any ? 0 : deadline);
++      if (any ? r != VK_TIMEOUT : r != VK_SUCCESS)
++         return r;
++   }
++   if (!any || !count)
++      return VK_SUCCESS;
++   if (os_time_get_nano() >= deadline)
++      return VK_TIMEOUT;
++
++   /* Small wait sets are the normal case: GPU progress plus a CPU wake. */
++   struct timeline_fd_waiter local_watches[8];
++   struct pollfd local_fds[9];
++   struct timeline_fd_waiter *watches = count <= 8 ? local_watches : calloc(count, sizeof(*watches));
++   struct pollfd *fds = count <= 8 ? local_fds : calloc((size_t)count + 1, sizeof(*fds));
++   int wake_fd = -1;
++   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (!watches || !fds)
++      goto out;
++   wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++   if (wake_fd < 0) {
++      result = vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "timeline eventfd: %m");
++      goto out;
++   }
++
++   for (;;) {
++      uint32_t armed = 0;
++      fds[count] = (struct pollfd){ .fd = wake_fd, .events = POLLIN };
++      do {
++         uint32_t i = armed++;
++         watches[i].state = NULL;
++         fds[i] = (struct pollfd){ .fd = -1, .events = POLLIN };
++         result = timeline_arm_fd(device, &waits[i], flags, wake_fd, &watches[i], &fds[i]);
++      } while (result == VK_NOT_READY && armed < count);
++
++      if (result == VK_NOT_READY) {
++         for (;;) {
++            struct timespec timeout;
++            uint64_t now = os_time_get_nano();
++            timespec_from_nsec(&timeout, deadline > now ? deadline - now : 0);
++            int ret = ppoll(fds, (nfds_t)count + 1, deadline == UINT64_MAX ? NULL : &timeout, NULL);
++            if (ret < 0 && errno == EINTR)
++               continue;
++            if (ret < 0)
++               result = vk_errorf(device, VK_ERROR_UNKNOWN, "timeline ppoll: %m");
++            else if (ret == 0)
++               result = VK_TIMEOUT;
++            break;
++         }
++      }
++
++      for (uint32_t i = 0; i < armed; i++) {
++         if (watches[i].state) {
++            mtx_lock(&watches[i].state->mutex);
++            list_delinit(&watches[i].link);
++            mtx_unlock(&watches[i].state->mutex);
++         }
++         if (fds[i].fd < 0)
++            continue;
++         if (result == VK_NOT_READY && fds[i].revents) {
++            result = vk_sync_timeline_wait(device, waits[i].sync, waits[i].wait_value, flags, 0);
++            if (result == VK_TIMEOUT) {
++               result = fds[i].revents & (POLLERR | POLLNVAL | POLLHUP)
++                  ? vk_errorf(device, VK_ERROR_UNKNOWN, "timeline fence error") : VK_NOT_READY;
++            }
++         }
++         close(fds[i].fd);
++      }
++      if (result != VK_NOT_READY)
++         break;
++      /* A host signal or a newly submitted point raced the poll. Re-arm
++       * using current state; nobody can write to this fd after unlink. */
++      uint64_t value;
++      while (read(wake_fd, &value, sizeof(value)) < 0 && errno == EINTR) {}
++   }
++out:
++   if (wake_fd >= 0)
++      close(wake_fd);
++   if (watches != local_watches)
++      free(watches);
++   if (fds != local_fds)
++      free(fds);
++   return result;
++}
++#endif
++
+ struct vk_sync_timeline_type
+ vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type)
+ {
+diff --git a/src/vulkan/runtime/vk_sync_timeline.h b/src/vulkan/runtime/vk_sync_timeline.h
+index 50642efc5cf05d58dc85e09636bee9c303afb469..e2403a580963ca600597882a928cc7a0b9bebfe6 100644
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -44,6 +44,13 @@ struct vk_sync_timeline_type {
+ struct vk_sync_timeline_type
+ vk_sync_timeline_get_type(const struct vk_sync_type *point_sync_type);
+ 
++#ifdef __linux__
++/* For point types that export non-destructive, pollable sync files. */
++VkResult vk_sync_timeline_wait_many_fd(struct vk_device *device, uint32_t count,
++                                      const struct vk_sync_wait *waits,
++                                      enum vk_sync_wait_flags flags, uint64_t deadline);
++#endif
++
+ struct vk_sync_timeline_point {
+    struct vk_sync_timeline_state *timeline_state;
+ 
+@@ -73,6 +80,9 @@ struct vk_sync_timeline_state {
+ 
+    struct list_head pending_points;
+    struct list_head free_points;
++#ifdef __linux__
++   struct list_head fd_waiters;
++#endif
+ };
+ 
+ /** Implements a timeline vk_sync type on top of a binary vk_sync

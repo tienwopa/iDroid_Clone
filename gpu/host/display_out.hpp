@@ -17,16 +17,19 @@
 #include <media/NdkImageReader.h>
 #include <reims_vgpu.h>
 
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <condition_variable>
-#include <map>
+#include <array>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <string>
@@ -52,16 +55,10 @@ class DisplayOut {
   uint32_t height() const { return height_; }
 
   // Whether the app shows what is presented now.
-  bool showing() {
-    std::lock_guard<std::mutex> hold(lock_);
-    return link_ >= 0 && showing_ && !retired_;
-  }
+  bool showing() const { return showing_.load(std::memory_order_relaxed); }
 
   // A second's count, for the log: frames sent, and since the start.
-  void note_presented() {
-    std::lock_guard<std::mutex> hold(lock_);
-    ++presented_;
-  }
+  void note_presented() { presented_.fetch_add(1, std::memory_order_relaxed); }
 
  private:
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
@@ -69,7 +66,9 @@ class DisplayOut {
   static constexpr int32_t kImages = 8;
 
   AImageReader* make_reader(ANativeWindow** window) {
-    const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    const char* readable = std::getenv("IDROID_READABLE_SCANOUT");
+    if (readable && std::string(readable) == "1") usage |= AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
     AImageReader* reader = nullptr;
     media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
                                                       AIMAGE_FORMAT_RGBA_8888, usage, kImages, &reader);
@@ -107,7 +106,7 @@ class DisplayOut {
       if (replaced) {
         discard = reader_;
         reader_ = next;
-        held_.clear();  // AImageReader_delete also deletes each acquired image.
+        held_count_ = 0;  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
       }
     }
@@ -122,10 +121,10 @@ class DisplayOut {
   // The reader's thread: a frame the library presented.
   void image_available(AImageReader* source) {
     std::unique_lock<std::mutex> hold(lock_);
-    if (source == reader_ && held_.size() == kImages) {
+    if (source == reader_ && held_count_ == kImages) {
       // SurfaceFlinger may still be scanning out the oldest image.
       ++waited_;
-      image_released_.wait(hold, [&] { return held_.size() < kImages || retired_ || source != reader_; });
+      image_released_.wait(hold, [&] { return held_count_ < kImages || retired_ || source != reader_; });
     }
     // The new producer may draw before the replacement call returns. Drain its
     // frames while there is no link. Never acquire from the retired reader.
@@ -184,44 +183,78 @@ class DisplayOut {
       return;
     }
     if (fence >= 0) close(fence);
-    held_[seq] = image;
+    held_[held_count_++] = {seq, image};
     ++frames_;
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
       say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
           "for release, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
-      since_ = t, frames_ = presented_ = released_ = dropped_ = waited_ = 0;
+          frames_, t - since_, presented_.exchange(0, std::memory_order_relaxed), released_, dropped_, waited_, held_count_);
+      since_ = t, frames_ = released_ = dropped_ = waited_ = 0;
     }
   }
 
-  // The relay, for as long as it lives, again and again: the app may come and go.
+  int open_relay(pid_t& pid) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
+      say_("the display: no socket pair (%s)", strerror(errno));
+      return -1;
+    }
+    const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
+    pid = fork();
+    if (pid == 0) {
+      fcntl(sv[1], F_SETFD, 0);
+      for (int fd = 3; fd < 1024; ++fd)
+        if (fd != sv[1]) close(fd);
+      execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    close(sv[1]);
+    if (pid < 0) {
+      close(sv[0]);
+      say_("the display: no relay (%s)", strerror(errno));
+      return -1;
+    }
+    return sv[0];
+  }
+
+  int connect_app() {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    constexpr char name[] = IDROID_DISPLAY_LINK_NAME;
+    memcpy(address.sun_path + 1, name, sizeof name - 1);
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address), offsetof(sockaddr_un, sun_path) + sizeof name) == 0) {
+      ucred peer{};
+      socklen_t len = sizeof peer;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) return fd;
+      errno = EACCES;
+    }
+    const int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+
   void link_loop() {
+    const bool direct = relay_ == "direct";
     for (;;) {
-      int sv[2];
-      if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
-        say_("the display: no socket pair (%s)", strerror(errno));
-        return;
-      }
-      const std::string command = "exec " + relay_ + " " + std::to_string(sv[1]);
-      const pid_t pid = fork();
-      if (pid == 0) {
-        fcntl(sv[1], F_SETFD, 0);
-        for (int fd = 3; fd < 1024; ++fd)
-          if (fd != sv[1]) close(fd);
-        execl("/system/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-      }
-      close(sv[1]);
-      if (pid < 0) {
-        close(sv[0]);
-        say_("the display: no relay (%s)", strerror(errno));
-        return;
+      pid_t pid = -1;
+      const int fd = direct ? connect_app() : open_relay(pid);
+      if (fd < 0) {
+        if (!direct) return;
+        if (errno != ENOENT && errno != ECONNREFUSED && errno != EAGAIN && errno != EINTR) {
+          say_("the display: cannot connect to the app (%s)", strerror(errno));
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        continue;
       }
       {
         std::lock_guard<std::mutex> hold(lock_);
-        link_ = sv[0];
+        link_ = fd;
       }
       for (;;) {
         DisplayPacket p;
@@ -233,7 +266,7 @@ class DisplayOut {
         msg.msg_control = control;
         msg.msg_controllen = sizeof control;
         ssize_t n;
-        do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
+        do n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
         int fence = -1;
         size_t descriptors = 0;
@@ -258,13 +291,14 @@ class DisplayOut {
         }
         std::lock_guard<std::mutex> hold(lock_);
         if (released) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
+          for (size_t i = 0; i < held_count_; ++i) {
+            if (held_[i].seq != p.a) continue;
+            AImage_deleteAsync(held_[i].image, fence);
             fence = -1;
-            held_.erase(it);
+            held_[i] = held_[--held_count_];
             image_released_.notify_one();
             ++released_;
+            break;
           }
         } else if (p.magic == kDisplayShowing) {
           // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
@@ -278,7 +312,7 @@ class DisplayOut {
         if (fence >= 0) close(fence);
       }
       // Wake any producer send before taking its lock and closing the link.
-      shutdown(sv[0], SHUT_RDWR);
+      shutdown(fd, SHUT_RDWR);
       bool retired;
       {
         std::lock_guard<std::mutex> hold(lock_);
@@ -288,24 +322,26 @@ class DisplayOut {
         release_fences_ = false;
         sent_.clear();
         // Keep unresolved images acquired while this producer still owns the queue.
-        retired = retired_ = !held_.empty();
+        retired = retired_ = held_count_ != 0;
         image_released_.notify_one();
       }
-      close(sv[0]);
-      int status = 0;
-      pid_t ended;
-      do ended = waitpid(pid, &status, 0);
-      while (ended < 0 && errno == EINTR);
-      // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
-      // that cannot run, or run-as refusing the package.
-      if (ended < 0) {
-        say_("the display: waiting for the relay failed (%s)", strerror(errno));
-        return;
-      }
-      if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
-        say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
-            status);
-        return;
+      close(fd);
+      if (!direct) {
+        int status = 0;
+        pid_t ended;
+        do ended = waitpid(pid, &status, 0);
+        while (ended < 0 && errno == EINTR);
+        // The relay ends with 0 (this end closed) or 3 (the app went); anything else is a relay
+        // that cannot run, or run-as refusing the package.
+        if (ended < 0) {
+          say_("the display: waiting for the relay failed (%s)", strerror(errno));
+          return;
+        }
+        if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 3)) {
+          say_("the display: the relay cannot run (%s: status %#x); frames go the panel link's way", relay_.c_str(),
+              status);
+          return;
+        }
       }
       if (retired && !replace_reader()) {
         say_("the display: cannot replace the retired queue; frames go the panel link's way");
@@ -320,17 +356,22 @@ class DisplayOut {
   std::string relay_;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
 
+  // A new connection sets this only after the previous producer has been retired
+  // or replaced. A swap can inspect it while the image callback is sending a fence.
+  std::atomic<bool> showing_{false};
+  std::atomic<uint32_t> presented_{0};
   std::mutex lock_;  // all below
   AImageReader* reader_ = nullptr;
   AImageReader* next_reader_ = nullptr;
   std::condition_variable image_released_;
   int link_ = -1;
-  bool showing_ = false;
   bool release_fences_ = false;
   bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
-  std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
+  struct Held { uint32_t seq; AImage* image; };
+  std::array<Held, kImages> held_{};
+  size_t held_count_ = 0;
   uint32_t seq_ = 0;
   double since_ = 0;
-  uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
+  uint32_t frames_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
 };

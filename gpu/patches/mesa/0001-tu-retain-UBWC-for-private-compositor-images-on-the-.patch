@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 14:13:24 +0800
+Subject: [PATCH] tu: retain UBWC for private compositor images on the iDroid
+ A840 path
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Inappropriate [iDroid A840 profile]
+---
+ src/freedreno/vulkan/tu_device.cc |  5 +++++
+ src/freedreno/vulkan/tu_device.h  |  1 +
+ src/freedreno/vulkan/tu_image.cc  | 12 +++++++++++-
+ src/freedreno/vulkan/tu_util.cc   |  1 +
+ src/freedreno/vulkan/tu_util.h    |  1 +
+ 5 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 7458166b45365217cbaa83cfca1112a790dad674..34880be72f1626de898a350030c891e6d35ca1a2 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1727,6 +1727,11 @@ tu_physical_device_init(struct tu_physical_device *device,
+                                device->dev_id.chip_id, device->dev_id.gpu_id);
+    }
+ 
++   /* The device table resolves both the two- and three-slice variants. */
++   device->idroid_a840 = TU_DEBUG_START(IDROID840) && !strcmp(fd_name, "Adreno (TM) 840");
++   if (device->idroid_a840)
++      mesa_logi("iDroid A840 compositor profile active");
++
+    const struct fd_dev_info info = fd_dev_info(&device->dev_id);
+    assert(info.chip);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0ef3a06d6df7b8e555059e05ac6500de23e7ba4b..c3b06ba433eee975ec42dbdbba8a416a8968b6d4 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -176,6 +176,7 @@ struct tu_physical_device
+    int emulate_second_queue;
+ 
+    struct fd_dev_id dev_id;
++   bool idroid_a840;
+    struct fd_dev_info dev_info;
+    const struct fd_dev_info *info;
+ 
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index ac092eb63019841d4e577934c2165fd203ba6e13..ac452b57d87e0d1c504776204523aa9b2123552d 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -720,7 +720,17 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       ubwc_enabled = false;
+    }
+ 
+-   if (TU_DEBUG(NOUBWC)) {
++   /* iDroid pairs its device profile with noubwc so an unpatched ICD
++    * still takes the conservative path. An optimal private image never
++    * crosses the gralloc boundary. Leave the format/usage checks above
++    * in charge for those images. An explicit allocator layout below
++    * remains authoritative in either case. */
++   const bool private_optimal = pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++      !image->vk.external_handle_types && !plane_layouts &&
++      modifier == DRM_FORMAT_MOD_INVALID &&
++      !vk_image_is_android_native_buffer(&image->vk) &&
++      !vk_image_is_android_native_buffer_alias(&image->vk);
++   if (TU_DEBUG(NOUBWC) && !(device->physical_device->idroid_a840 && private_optimal)) {
+       ubwc_enabled = false;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index aa11946d334f69bd790a5ed94345ba94bdfb028c..96af35ee20fe0b878c4b8924422147e587539352 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -27,6 +27,7 @@ static const struct debug_control tu_debug_options[] = {
+    { "forcebin", TU_DEBUG_FORCEBIN },
+    { "layout", TU_DEBUG_LAYOUT },
+    { "noubwc", TU_DEBUG_NOUBWC },
++   { "idroid840", TU_DEBUG_IDROID840 },
+    { "nomultipos", TU_DEBUG_NOMULTIPOS },
+    { "nolrz", TU_DEBUG_NOLRZ },
+    { "nolrzfc", TU_DEBUG_NOLRZFC },
+diff --git a/src/freedreno/vulkan/tu_util.h b/src/freedreno/vulkan/tu_util.h
+index c212db40e73d1507dc341c434916c75f5d849f8e..2683b83c79e70cd336b0e1994efa99878654f9ef 100644
+--- a/src/freedreno/vulkan/tu_util.h
++++ b/src/freedreno/vulkan/tu_util.h
+@@ -75,6 +75,7 @@ enum tu_debug_flags : uint64_t
+    TU_DEBUG_FORCE_CONCURRENT_BINNING = BITFIELD64_BIT(36),
+    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
+    TU_DEBUG_GMEM_WARMUP              = BITFIELD64_BIT(38),
++   TU_DEBUG_IDROID840                = BITFIELD64_BIT(39),
+ };
+ 
+ struct tu_env {

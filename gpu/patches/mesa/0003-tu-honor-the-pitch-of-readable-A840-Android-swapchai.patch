@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 12 Dec 2026 14:25:15 +0800
+Subject: [PATCH] tu: honor the pitch of readable A840 Android swapchain
+ buffers
+
+Signed-off-by: Codex <codex@localhost>
+Upstream-Status: Inappropriate [iDroid A840 profile]
+---
+ src/freedreno/vulkan/tu_image.cc | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index ac452b57d87e0d1c504776204523aa9b2123552d..9279bdb62d17866ae9649eaf5795557f4a5cba84 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include "tu_image.h"
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++#include <hardware/gralloc.h>
++#endif
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ 
+@@ -1052,6 +1055,17 @@ tu_CreateImage(VkDevice _device,
+ 
+       plane_layouts = a_plane_layouts;
+       modifier = eci.drmFormatModifier;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      if (device->physical_device->idroid_a840) {
++         const VkNativeBufferANDROID *anb = vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
++         /* A fallback mapper can report a stride but no modifier. Never
++          * guess a pitch-linear layout for an arbitrary GPU-only handle. */
++         if (modifier == DRM_FORMAT_MOD_INVALID &&
++             (anb->usage & GRALLOC_USAGE_SW_READ_MASK) == GRALLOC_USAGE_SW_READ_OFTEN) {
++            modifier = DRM_FORMAT_MOD_LINEAR;
++         }
++      }
++#endif
+    }
+ 
+    result = TU_CALLX(device, tu_image_init)(device, image, pCreateInfo,

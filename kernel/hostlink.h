@@ -51,11 +51,13 @@
 // whole cycles, never part of one.
 //
 // The battery's fuel gauge uses a Unix socket in the Android app's private directory.
-// The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
-// record whenever it changes: u32 'IDBT', then i32 each: percent, BatteryManager status,
+// The server greets the client with one byte (2). The client sends a record whenever the
+// reading changes. The legacy record is 40 bytes: u32 'IDBT', then i32 each: percent, BatteryManager status,
 // plugged (BatteryManager.BATTERY_PLUGGED_* bits), present, temperature (0.1 degrees
 // Celsius), millivolts, milliamps (into the battery: negative while it discharges), the
-// charge left in mAh and the charge cycles (-1 each: not known). The first process (launchd)
+// charge left in mAh and the charge cycles (-1 each: not known). 'IDB2' adds an i32
+// BatteryManager capacity level after the cycles. A client without a greeting uses 'IDBT'.
+// The first process (launchd)
 // serves it from the start: a process reads whether there is a battery once (MobileGestalt's
 // gas-gauge-battery, from BatteryInstalled), so the first reading must come before them.
 //

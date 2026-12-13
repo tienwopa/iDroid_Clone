@@ -1086,6 +1086,7 @@ void probes_enable(bool on) {
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
 }
+bool probes_configured() { return g_nprobes || g_npokes; }
 void probe_tick() {
   if (g_probes_on && (g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
 }
