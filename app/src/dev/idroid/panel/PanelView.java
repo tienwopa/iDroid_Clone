@@ -135,6 +135,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; macOS external display when connected
     private int externalWidth, externalHeight;  // guarded by lock
+    private boolean trackpadDrawn;     // guarded by lock
     private volatile boolean panelOn = true;
     private BootStats stats;
     private long linkBaseline;
@@ -330,6 +331,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             surfaceReady = true;
+            trackpadDrawn = false;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
             hasExternal = externalHolder != null;
         }
@@ -345,7 +347,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         boolean hasExternal;
-        synchronized (lock) { hasExternal = externalHolder != null; }
+        synchronized (lock) {
+            hasExternal = externalHolder != null;
+            if (hasExternal) trackpadDrawn = false;
+        }
         if (!hasExternal) layoutScreen(width, height);
         draw();
     }
@@ -355,6 +360,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean hasExternal;
         synchronized (lock) {
             surfaceReady = false;
+            trackpadDrawn = false;
             hasExternal = externalHolder != null;
         }
         if (!hasExternal) DisplayLink.surface(this, null);
@@ -364,12 +370,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setExternalSurface(SurfaceHolder holder, int width, int height) {
         android.view.Surface activeSurface;
         int layoutW, layoutH;
+        boolean targetChanged, routingChanged;
         synchronized (drawLock) {
             synchronized (lock) {
+                if (holder == externalHolder && width == externalWidth && height == externalHeight) return;
+                targetChanged = holder != externalHolder;
+                routingChanged = (holder != null) != (externalHolder != null);
                 externalHolder = holder;
                 externalWidth = width;
                 externalHeight = height;
                 if (holder != null) {
+                    trackpadDrawn = false;
                     activeSurface = holder.getSurface();
                     layoutW = width > 0 ? width : getWidth();
                     layoutH = height > 0 ? height : getHeight();
@@ -379,11 +390,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     layoutH = getHeight();
                 }
             }
-            DisplayLink.surface(this, activeSurface);
+            if (routingChanged) cancelTouches();
+            if (targetChanged) DisplayLink.surface(this, activeSurface);
         }
         if (layoutW > 0 && layoutH > 0) layoutScreen(layoutW, layoutH);
         placeLayer();
-        applyRateNow();
+        if (targetChanged) applyRateNow();
         draw();
         keepMoving();
     }
@@ -543,7 +555,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 target = externalHolder != null ? externalHolder : (surfaceReady ? getHolder() : null);
                 if (target == null) return;
-                showTrackpad = externalHolder != null && surfaceReady;
+                showTrackpad = externalHolder != null && surfaceReady && !trackpadDrawn;
                 Canvas c = null;
                 try {
                     c = target.lockHardwareCanvas();
@@ -578,7 +590,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 alpha = shown(SystemClock.uptimeMillis());
             }
-            if (showTrackpad) drawTrackpad();
+            if (showTrackpad && drawTrackpad()) {
+                synchronized (lock) { trackpadDrawn = true; }
+            }
             // A failure shows nothing of the GPU's own layer, whatever the link says it has
             // ready: the reason is the screen.
             DisplayLink.alpha(this, failed ? 0 : alpha);
@@ -586,15 +600,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    private void drawTrackpad() {
+    private boolean drawTrackpad() {
         SurfaceHolder phone = getHolder();
         Canvas c = null;
         try {
             c = phone.lockHardwareCanvas();
         } catch (IllegalStateException | IllegalArgumentException ignored) {
-            return;
+            return false;
         }
-        if (c == null) return;
+        if (c == null) return false;
         try {
             int w = c.getWidth(), h = c.getHeight();
             float d = getResources().getDisplayMetrics().density;
@@ -619,6 +633,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             p.setTextSize(12f * d);
             c.drawText("1 finger move \u00b7 Tap click \u00b7 2 fingers right-click & scroll",
                     w / 2f, h * 0.48f + 24f * d, p);
+            return true;
         } finally {
             try { phone.unlockCanvasAndPost(c); } catch (IllegalStateException | IllegalArgumentException ignored) { }
         }

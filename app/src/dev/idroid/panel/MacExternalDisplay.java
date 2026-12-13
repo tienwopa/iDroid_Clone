@@ -159,8 +159,8 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
             } catch (IllegalArgumentException ignored) {
                 // Display already detached.
             }
+            panel.setExternalSurface(null, 0, 0);
         }
-        panel.setExternalSurface(null, 0, 0);
     }
 
     private void notifyListener(boolean available, boolean active, String label) {
@@ -188,6 +188,18 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
 
         ExternalPresentation(Context outerContext, Display display) {
             super(outerContext, display);
+            setCancelable(false);
+            setCanceledOnTouchOutside(false);
+            setOnDismissListener(d -> {
+                if (presentation != this) return;
+                int dismissedId = activeDisplayId;
+                presentation = null;
+                activeDisplayId = Display.INVALID_DISPLAY;
+                Display cur = pickDisplay(activity, activityDisplayId(activity));
+                if (cur != null && cur.getDisplayId() == dismissedId) enabled = false;
+                panel.setExternalSurface(null, 0, 0);
+                sync();
+            });
             surfaceView = new SurfaceView(getContext());
             surfaceView.setFocusable(true);
             surfaceView.setFocusableInTouchMode(true);
