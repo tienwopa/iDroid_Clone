@@ -1295,9 +1295,9 @@ func prepareMacOSData(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	// 1. Seed Data volume templates (/private, /Library, /Users) from SSV.
+	// 1. Seed Data volume templates (/Applications, /private, /Library, /Users) from SSV.
 	tmpl := filepath.Join(root, "System/Library/Templates/Data")
-	for _, sub := range []string{"private", "Library", "Users"} {
+	for _, sub := range []string{"Applications", "private", "Library", "Users"} {
 		src := filepath.Join(tmpl, sub)
 		if info, err := os.Stat(src); err == nil && info.IsDir() {
 			if err := copyTreeIfMissing(src, filepath.Join(root, sub)); err != nil {
@@ -1311,6 +1311,7 @@ func prepareMacOSData(root string) error {
 		".resolve",
 		"System/Volumes/Data",
 		"System/Volumes/Preboot/Cryptexes/OS",
+		"System/Volumes/Preboot/Cryptexes/App",
 		"System/Volumes/VM",
 		"System/Library/Caches/idroid",
 		"System/Library/LaunchAgents",
@@ -1342,8 +1343,14 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
-	for _, d := range []string{"", ".resolve", "System", "System/Library", "System/Library/xpc", "Library", "private", "private/var", "private/var/db", "Users"} {
+	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
+	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
+	for _, d := range []string{
+		"", ".resolve", "System", "System/Library", "System/Library/xpc",
+		"System/Volumes", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes",
+		"System/Volumes/Preboot/Cryptexes/OS", "System/Volumes/Preboot/Cryptexes/App",
+		"Library", "private", "private/var", "private/var/db", "Users",
+	} {
 		_ = os.Chmod(filepath.Join(root, d), 0o755)
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
@@ -1479,6 +1486,7 @@ func prepareMacOSData(root string) error {
 	}
 
 	dockApps := [][2]string{
+		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
