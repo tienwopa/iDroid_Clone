@@ -25,6 +25,7 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_aio.h"
 #include "bsd_lock.h"
 #include "bsd_fd.h"
 #include "commpage.h"
@@ -1019,6 +1020,7 @@ std::atomic<int> g_ulock_waiters_lock{0};
 }  // namespace
 
 void reset_sync_after_fork() {
+  bsd_aio::reset();
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
@@ -2066,6 +2068,22 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (net_call(n, a, &r)) return r;
       if (fs_call(c, n, a, &r)) return r;
       if (misc_call(c, n, a, &r)) return r;
+      static constexpr bsd_aio::Ops kAioOps{
+          copy_in,
+          vm::range_in_guest,
+          memobj::prepare_write,
+          [](int dsig) {
+            int lsig = proc::darwin_signal_to_linux(dsig);
+            if (lsig <= 0) return;
+            if (!guest_signal_is_caught(dsig)) {
+              ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
+              return;
+            }
+            ::kill(getpid(), lsig);
+          },
+          kLogFd,
+      };
+      if (bsd_aio::call(n, a, &r, kAioOps)) return r;
       ILOG(kMissing, "bsd %s (%d)", bsd_name(n), n);
       return Sys::fail(d::ENOSYS_);
     }

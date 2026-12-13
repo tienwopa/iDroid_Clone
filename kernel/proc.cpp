@@ -3,6 +3,7 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bsd_aio.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -320,6 +321,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
