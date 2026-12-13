@@ -201,7 +201,49 @@ int main() {
     }
   }
 
-  // 4. And the lock works afterwards.
+  // 4. Concurrent near-capacity refills must see spares published by sibling refills
+  //    rather than falsely declaring arena exhaustion.
+  bool refill_ok = true;
+  for (int trial = 0; trial < 8; ++trial) {
+    fflush(stdout);
+    pid_t runner = fork();
+    if (runner == 0) {
+      shm::init();
+      auto* go = static_cast<std::atomic<uint32_t>*>(
+          mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+      if (go == MAP_FAILED) _exit(2);
+      go->store(0, std::memory_order_relaxed);
+      // Reserve all but 4096 bytes (4 x 1024-byte blocks) of the 8 GiB virtual arena.
+      void* pad = shm::alloc((8ull << 30) - 8192 - 16);
+      if (!pad) _exit(2);
+      pid_t racers[4];
+      for (int i = 0; i < 4; ++i) {
+        if ((racers[i] = fork()) == 0) {
+          while (!go->load(std::memory_order_acquire)) {}
+          void* p = shm::alloc(512);  // 1024-byte class (batch=4)
+          if (!p) _exit(1);
+          static_cast<volatile uint8_t*>(p)[0] = 0x5a;
+          _exit(0);
+        }
+      }
+      go->store(1, std::memory_order_release);
+      int ok_children = 0;
+      for (pid_t r : racers) {
+        int st = 0;
+        waitpid(r, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) ok_children++;
+      }
+      munmap(go, 4096);
+      _exit(ok_children == 4 ? 0 : 1);
+    }
+    int st = 0;
+    waitpid(runner, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) refill_ok = false;
+  }
+  if (!refill_ok) failures++;
+  printf("near-capacity concurrent refill: %s\n", refill_ok ? "ok" : "FAILED");
+
+  // 5. And the lock works afterwards.
   s->lock.lock();
   s->lock.unlock();
   printf(failures ? "FAILED\n" : "done\n");
