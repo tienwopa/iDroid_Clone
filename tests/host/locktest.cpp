@@ -204,6 +204,44 @@ int main() {
   // 4. And the lock works afterwards.
   s->lock.lock();
   s->lock.unlock();
+
+  // 5. Core macOS and iOS daemons are protected from memory-pressure shedding.
+  const char* must_protect[] = {
+      "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
+      "/usr/libexec/hidd",
+      "/usr/libexec/opendirectoryd",
+      "/usr/libexec/diskarbitrationd",
+      "/System/Library/CoreServices/logind",
+      "/System/Library/CoreServices/iconservicesd",
+      "/System/Library/CoreServices/launchservicesd",
+      "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/Support/coreservicesd",
+      "/usr/libexec/secinitd",
+      "/System/Library/Frameworks/LocalAuthentication.framework/Support/coreauthd",
+      "/usr/libexec/amfid",
+      "/usr/libexec/pboard",
+      "/usr/libexec/xpcproxy",
+      "/usr/sbin/coreaudiod",
+      "/usr/libexec/idroid-dns",
+  };
+  for (const char* p : must_protect) {
+    if (!proc::is_protected_daemon(p)) {
+      printf("protected_daemon(%s): FAILED (expected true)\n", p);
+      failures++;
+    }
+  }
+  const char* may_shed[] = {
+      nullptr,
+      "",
+      "/usr/libexec/some_noncore_helper",
+      "/System/Library/PrivateFrameworks/Foo.framework/XPCServices/bar",
+  };
+  for (const char* p : may_shed) {
+    if (proc::is_protected_daemon(p)) {
+      printf("protected_daemon(%s): FAILED (expected false)\n", p ? p : "null");
+      failures++;
+    }
+  }
+
   printf(failures ? "FAILED\n" : "done\n");
   return failures != 0;
 }
