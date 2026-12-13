@@ -385,24 +385,32 @@ final class Gpu {
     }
 
     /**
-     * The rate the default display may refresh at: the highest mode at its current
-     * resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
-     * which battery saver holds the panel to while it is on). 0 with no display.
-     * `peak_refresh_rate` is a per-user System setting, read for this app's user,
-     * and unset there is no known cap.
+     * The rate the active macOS or default display may refresh at: for macOS with a
+     * connected presentation display, uses that external display's active mode rate
+     * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
+     * mode at its current resolution at or under the peak the system allows (`saver`:
+     * capped at 60 Hz). 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
-        float allowed = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        Display d = Device.current(c) == Device.MAC ? Device.macDisplay(c) : null;
+        boolean external = d != null;
+        if (d == null) {
+            DisplayManager dm = c.getSystemService(DisplayManager.class);
+            d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        }
         if (d == null) return 0;
+        Display.Mode now = d.getMode();
+        if (now == null) return 0;
+        float active = now.getRefreshRate();
+        if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
-        float active = d.getMode().getRefreshRate();
+        float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
         for (Display.Mode m : d.getSupportedModes())
-            if (m.getPhysicalWidth() == d.getMode().getPhysicalWidth()
-                    && m.getPhysicalHeight() == d.getMode().getPhysicalHeight()
+            if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                    && m.getPhysicalHeight() == now.getPhysicalHeight()
                     && (peak == 0 || m.getRefreshRate() <= peak + 1))
                 allowed = Math.max(allowed, m.getRefreshRate());
         if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);

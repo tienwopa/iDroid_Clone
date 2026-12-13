@@ -12,6 +12,7 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
+#include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <media/NdkImageReader.h>
@@ -87,6 +88,7 @@ class DisplayOut {
       AImageReader_delete(reader);
       return nullptr;
     }
+    ANativeWindow_setBuffersDataSpace(*window, ADATASPACE_SRGB);
     return reader;
   }
 
