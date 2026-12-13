@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:36:19 +0000
+Subject: [PATCH] runtime: log device capabilities on M2V_DUMP_SPIRV
+
+Report the Vulkan driver identity and rendering capabilities under the existing diagnostic gate.
+
+Upstream-Status: Pending
+Signed-off-by: ApplicationCoding <76902392+ApplicationCoding@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 12 +++++++
+ .../src/tests/one_path.rs                     | 35 +++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..11aa0660356f7f42889b4d52f5cae080a741e764 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -663,6 +663,8 @@ impl Device {
+             Some(described) => described(description),
+             None => description,
+         };
++        let driver_id = description.driver_id.map(|driver_id| driver_id.as_raw());
++        let driver_version = description.driver_version;
+         let translator = (metal2vulkan::device::Device::from_queries(description))
+             .map_err(Error::translation)?;
+         let family = capabilities.queue_family;
+@@ -980,6 +982,16 @@ impl Device {
+         // Qualcomm's driver, every version: the one measured is the only one known, and a fill
+         // recorded the other way writes the same bytes on a driver without the fault.
+         let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
++        let dump_device = std::env::var_os("M2V_DUMP_SPIRV").is_some();
++        if dump_device {
++            eprintln!(
++                "metal2vulkan: device: driver_id={driver_id:?} driver_version={driver_version:#x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
++                capabilities.feedback_loop,
++                capabilities.tile_image_color_read,
++                capabilities.raster_order,
++                fill_skips,
++            );
++        }
+         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
+         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
+         // all virtual aliases of the same physical page (including cross-process memfd mappings),
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 78da036e553d05f885feb95874ba453c8224061b..faf3666f9c6d69804ab63fbde1fbdf983ed78bd9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -87,6 +87,41 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "properties.properties.device_type,",
+     ),
++    // The device identity is printed only under the diagnostic gate; it selects no path.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let driver_id = description.driver_id.map(|driver_id| driver_id.as_raw());",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let driver_version = description.driver_version;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "\"metal2vulkan: device: driver_id={driver_id:?} driver_version={driver_version:#x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
++    ),
++    // The device's existing driver-ID workarounds are narrowly documented at their use sites.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let fill_skips = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "&& vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;",
++    ),
++    // The opt-in gates diagnostics only, including the existing SPIR-V dump.
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let dump_device = std::env::var_os(\"M2V_DUMP_SPIRV\").is_some();",
++    ),
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "let kept = std::env::var_os(\"M2V_DUMP_SPIRV\").is_some();",
++    ),
++    (
++        "metal2vulkan-runtime/src/render.rs",
++        "if let Some(dir) = std::env::var_os(\"M2V_DUMP_SPIRV\") {",
++    ),
+     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
+     // made it, as a Vulkan pipeline cache's header keeps its data to them.
+     (
