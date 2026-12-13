@@ -2071,8 +2071,15 @@ void input_from_host(const hostlink::Input& in) {
       }
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
-    g_ringer_on = in.b != 0;
-    if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    // Only emit a HID transition when the switch actually moves: PanelLink sends the
+    // current ringer position on every reconnect (such as reopening the app), and
+    // re-enqueuing an unchanged position injects a spurious ringer event into iOS (#1103).
+    const bool ring = in.b != 0;
+    if (ring != g_ringer_on) {
+      g_ringer_on = ring;
+      if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone))
+        enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
+    }
   } else if (in.kind == hostlink::Input::kKey) {
     const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
     HidService* d = (page == kUsagePageKeyboard)

@@ -57,6 +57,7 @@ final class PanelLink {
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches and samples that follow
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
+    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -142,7 +143,9 @@ final class PanelLink {
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
     void ringer(boolean ring) {
+        if (ringerSet && ringer == ring) return;
         ringer = ring;
+        ringerSet = true;
         sendRinger();
     }
 

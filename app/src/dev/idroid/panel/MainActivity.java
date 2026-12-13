@@ -435,6 +435,10 @@ public final class MainActivity extends Activity {
         super.onStart();
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
+        // Seed the phone's ringer position before starting the boot thread so
+        // PanelLink's connect handshake never sends its default (ring=true) ahead
+        // of the actual Android ringer mode (#1103).
+        startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         final AudioLink startSound = new AudioLink();
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
@@ -469,7 +473,6 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
-        startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
     }
 
     /**
