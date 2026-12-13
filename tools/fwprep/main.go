@@ -13,6 +13,8 @@
 //	                                                         (data.go; scripts/prepare-data.sh)
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
+//	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
+//	                                                         clock format, appearance (locale.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //
 // Progress goes to stdout, one line at a time, for the app to show:
@@ -50,6 +52,8 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
+	case "locale":
+		err = localeCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -70,6 +74,7 @@ func usage() {
        fwprep registry DEVICETREE OUT.bin
        fwprep registry -root DIR [DEVICETREE]
        fwprep data -root DIR -ikernel PATH [-lockscreen]
-       fwprep job -root DIR`)
+       fwprep job -root DIR
+       fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]`)
 	os.Exit(2)
 }

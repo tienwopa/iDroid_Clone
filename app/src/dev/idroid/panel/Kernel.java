@@ -116,6 +116,7 @@ final class Kernel {
         }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         try {
