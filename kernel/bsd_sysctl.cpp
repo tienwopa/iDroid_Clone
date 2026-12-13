@@ -184,6 +184,19 @@ const Entry* by_oid(const int* oid, unsigned n) {
   if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount)
     return &kEntries[oid[0] - kSyntheticBase];
   if (n != 2) return nullptr;
+  static const struct OidTable {
+    const Entry* tbl[10][128]{};
+    OidTable() {
+      for (const auto& e : kEntries) {
+        if (e.oid[0] > 0 && e.oid[0] < 10 && e.oid[1] >= 0 && e.oid[1] < 128 &&
+            !tbl[e.oid[0]][e.oid[1]]) {
+          tbl[e.oid[0]][e.oid[1]] = &e;
+        }
+      }
+    }
+  } kOidTable;
+  if (oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128)
+    return kOidTable.tbl[oid[0]][oid[1]];
   for (const auto& e : kEntries)
     if (e.oid[0] == oid[0] && e.oid[1] == oid[1]) return &e;
   return nullptr;

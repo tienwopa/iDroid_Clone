@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/event.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static void *churn_fd(void *arg) {
+  int fd = *(int *)arg;
+  for (int i = 0; i < 200; ++i) {
+    int sp[2];
+    if (i & 1) close(fd);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0) {
+      if (sp[0] != fd) {
+        (void)dup2(sp[0], fd);
+        close(sp[0]);
+      }
+      close(sp[1]);
+    }
+  }
+  return NULL;
+}
 
 int main(void) {
   int s[2], q = kqueue();
@@ -38,5 +55,40 @@ int main(void) {
   close(901);
   close(s[0]);
   close(s[1]);
+
+  // Concurrent EVFILT_READ registration and descriptor replacement must not leak knotes
+  // or break subsequent registrations when the fd number is reused.
+  int tq = kqueue();
+  assert(tq >= 0);
+  int sp[2];
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+  int shared_fd = sp[0];
+  close(sp[1]);
+  pthread_t th;
+  assert(pthread_create(&th, NULL, churn_fd, &shared_fd) == 0);
+  for (int i = 0; i < 200; ++i) {
+    EV_SET(&change, shared_fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    (void)kevent(tq, &change, 1, NULL, 0, NULL);
+    EV_SET(&change, shared_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(tq, &change, 1, NULL, 0, NULL);
+  }
+  pthread_join(th, NULL);
+  close(shared_fd);
+  assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+  assert(write(sp[1], "z", 1) == 1);
+  EV_SET(&change, sp[0], EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  assert(kevent(tq, &change, 1, &event, 1, &wait) == 1);
+  assert(!(event.flags & EV_ERROR) && event.ident == sp[0]);
+  close(sp[0]);
+  close(sp[1]);
+
+  // Arming a short EVFILT_TIMER after a long one must wake promptly.
+  EV_SET(&change, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 60000, NULL);
+  assert(kevent(tq, &change, 1, NULL, 0, NULL) == 0);
+  EV_SET(&change, 2, EVFILT_TIMER, EV_ADD | EV_ONESHOT, 0, 20, NULL);
+  assert(kevent(tq, &change, 1, &event, 1, &wait) == 1);
+  assert(!(event.flags & EV_ERROR) && event.ident == 2);
+  close(tq);
+
   puts("done");
 }
