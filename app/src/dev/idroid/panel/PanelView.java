@@ -821,9 +821,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
      * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
      * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
-     * Battery saver caps those requests at 60 Hz while it is on and lets them back to
-     * the guest's own rate when it goes off (saverObserver); the guest's own beat,
-     * set at boot to the capped peak, does not move.
+
      */
     @Override
     public void onRefreshRate(int hz) {
@@ -862,10 +860,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Display display = getDisplay();
             if (display == null || !(getContext() instanceof Activity)) return;
             Display.Mode now = display.getMode(), best = null;
+            boolean oneSize = true;
             for (Display.Mode m : display.getSupportedModes()) {
-                if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
+                if (m.getPhysicalWidth() != now.getPhysicalWidth()
+                        || m.getPhysicalHeight() != now.getPhysicalHeight()) {
+                    oneSize = false;
                     continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
+                }
+                boolean enough = m.getRefreshRate() > hz - 1;
+                boolean bestEnough = best != null && best.getRefreshRate() > hz - 1;
                 if (best == null || (enough && !bestEnough)
                         || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
                                                             : m.getRefreshRate() > best.getRefreshRate())))
@@ -874,9 +877,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
-            if (attrs.preferredDisplayModeId == best.getModeId()) return;
-            attrs.preferredDisplayModeId = best.getModeId();
+            int modeId = oneSize ? 0 : best.getModeId();
+            float rate = oneSize ? best.getRefreshRate() : 0;
+            if (attrs.preferredDisplayModeId == modeId && attrs.preferredRefreshRate == rate) return;
+            attrs.preferredDisplayModeId = modeId;
+            attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
+            android.util.Log.i("iDroid", "the window asks for " + (oneSize ? rate + " Hz" : "mode " + modeId));
         });
     }
 
