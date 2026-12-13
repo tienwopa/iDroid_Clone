@@ -4,6 +4,7 @@
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
 // verified; the firmware's binaries are all platform binaries.
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -82,6 +83,12 @@ void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
 struct Sig {
   uint32_t hash;
   char path[512];
+  // The file the signature was read from: a binary replaced at the same path (an app
+  // reinstalled into its container) is read again. Unlike XNU, which keeps the signature a
+  // process was started with, a process still running the replaced binary then gets the
+  // new file's signature too.
+  uint64_t dev, ino, size;
+  int64_t mtime_ns;
   char ident[256];
   char team[64];
   uint64_t slice_offset;
@@ -108,10 +115,8 @@ uint32_t path_hash(const char* s) {
   return h;
 }
 
-// Reads the signature of a (thin or fat) arm64e Mach-O.
-bool load(const char* guest_path, Sig* s) {
-  char hp[path::kMax];
-  if (path::resolve(guest_path, true, hp)) return false;
+// Reads the signature of a (thin or fat) arm64e Mach-O at host path `hp`.
+bool load(const char* hp, Sig* s) {
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   uint8_t h[32];
@@ -194,10 +199,25 @@ bool load(const char* guest_path, Sig* s) {
 
 const Sig* sig_of(const char* guest_path) {
   const uint32_t h = path_hash(guest_path);
-  for (int i = 0; i < g_count; ++i)
-    if (g_cache[i].hash == h && strcmp(g_cache[i].path, guest_path) == 0) return &g_cache[i];
-  const int idx = g_next++ % kCache;
-  if (g_count < kCache) ++g_count;
+  struct stat st = {};
+  char hp[path::kMax];
+  const bool resolved = path::resolve(guest_path, true, hp) == 0;
+  if (!resolved || stat(hp, &st) != 0) st = {};
+  const int64_t mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+  int idx = -1;
+  for (int i = 0; i < g_count; ++i) {
+    const Sig& c = g_cache[i];
+    if (c.hash != h || strcmp(c.path, guest_path) != 0) continue;
+    if (c.dev == st.st_dev && c.ino == st.st_ino && c.size == static_cast<uint64_t>(st.st_size) &&
+        c.mtime_ns == mtime_ns)
+      return &c;
+    idx = i;  // the same path, another file: read it into this entry
+    break;
+  }
+  if (idx < 0) {
+    idx = g_next++ % kCache;
+    if (g_count < kCache) ++g_count;
+  }
   Sig& s = g_cache[idx];
   free(s.superblob);
   free(s.ents);
@@ -205,7 +225,11 @@ const Sig* sig_of(const char* guest_path) {
   s = {};
   s.hash = h;
   snprintf(s.path, sizeof s.path, "%s", guest_path);
-  load(guest_path, &s);
+  s.dev = st.st_dev;
+  s.ino = st.st_ino;
+  s.size = static_cast<uint64_t>(st.st_size);
+  s.mtime_ns = mtime_ns;
+  if (resolved) load(hp, &s);
   return &s;
 }
 
