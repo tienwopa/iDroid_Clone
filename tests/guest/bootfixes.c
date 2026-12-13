@@ -59,6 +59,20 @@ static void* pidpath_worker(void* arg) {
 
 int main(void) {
   int bad = 0;
+  {
+    // Activity Monitor reads an out-of-line array, with separate CPU and word counts.
+    mach_port_t host = mach_host_self();
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t words = 0;
+    kern_return_t kr = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &words);
+    int ok = kr == KERN_SUCCESS && info && cpus > 0 && words == cpus * PROCESSOR_CPU_LOAD_INFO_COUNT;
+    if (kr == KERN_SUCCESS && info)
+      ok &= vm_deallocate(mach_task_self(), (vm_address_t)info, words * sizeof(*info)) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    printf("host_processor_info: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
 
   // 1. PROC_PIDPATHINFO return value & multithreaded safety.
   {

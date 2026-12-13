@@ -7,6 +7,7 @@
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <atomic>
 #include <cstring>
@@ -168,6 +169,51 @@ class Reply {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+
+// mach/processor_info.h and mach/machine.h: four cumulative natural_t
+// counters per processor, in user, system, idle, nice order.
+void processor_load(uint32_t* ticks, int count) {
+  if (FILE* stat = fopen("/proc/stat", "re")) {
+    char line[512];
+    while (fgets(line, sizeof line, stat)) {
+      int cpu;
+      unsigned long long user, nice, system, idle, wait, irq, soft;
+      if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
+                 &system, &idle, &wait, &irq, &soft) != 8 || cpu < 0 || cpu >= count) continue;
+      auto* row = ticks + cpu * 4;
+      row[0] = user;
+      row[1] = system + irq + soft;
+      row[2] = idle + wait;
+      row[3] = nice;
+    }
+    fclose(stat);
+    return;
+  }
+  // Android apps often cannot read /proc/stat. cpuidle exposes aggregate
+  // idle residency in microseconds, but cannot split busy time by privilege.
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  uint64_t elapsed = ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
+  for (int cpu = 0; cpu < count; ++cpu) {
+    uint64_t idle = 0;
+    int state = 0;
+    for (;; ++state) {
+      char path[128];
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
+      FILE* f = fopen(path, "re");
+      if (!f) break;
+      unsigned long long us;
+      int got = fscanf(f, "%llu", &us);
+      fclose(f);
+      if (got != 1) break;
+      idle += us;
+    }
+    if (state && idle <= elapsed) {
+      ticks[cpu * 4] = (elapsed - idle) / 10000;
+      ticks[cpu * 4 + 2] = idle / 10000;
+    }
+  }
+}
 uint64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);
@@ -282,6 +328,34 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   uint32_t& n = *out_size;
   int32_t buf[128];
   switch (rq.id) {
+    case gen::MIG_host_processor_info: {
+      // mach_host.defs: one out-of-line array, then processor and word counts.
+      if (rq.data_size < 4) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      int32_t flavor = arg<int32_t>(rq, 0);
+      int count = ncpu();
+      if (count <= 0 || (flavor != 1 && flavor != 2)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // The IPC layer copies the descriptor after serve() returns.
+      static thread_local std::vector<uint32_t> words;
+      if (flavor == 1) {  // PROCESSOR_BASIC_INFO
+        words.clear();
+        for (int i = 0; i < count; ++i)
+          words.insert(words.end(), {0x0100000c, 2, 1, uint32_t(i), uint32_t(i == 0)});
+      } else {  // PROCESSOR_CPU_LOAD_INFO
+        words.assign(count * 4, 0);
+        processor_load(words.data(), count);
+      }
+      ReplySpec sp;
+      sp.has_ool = true;
+      sp.ool = words.data();
+      sp.ool_len = words.size() * sizeof(uint32_t);
+      sp.u32(count);
+      sp.u32(words.size());
+      n = r.spec(sp);
+      return 0;
+    }
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
