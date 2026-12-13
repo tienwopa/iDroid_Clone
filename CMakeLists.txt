@@ -24,6 +24,7 @@ add_executable(ikernel
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
+  kernel/bsd_aio.cpp
   kernel/bsd_lock.cpp
   kernel/bsd_fd.cpp
   kernel/bsd_sysctl.cpp
