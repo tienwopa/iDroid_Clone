@@ -13,7 +13,11 @@
 
 #include "commpage.h"
 #include "log.h"
+#include "signals.h"
 #include "vm.h"
+
+extern "C" __attribute__((visibility("hidden"))) uint64_t g_fast_time_boot_cnt = 0;
+extern "C" __attribute__((visibility("hidden"))) uint32_t g_fast_time_mode = 0;
 
 namespace idroid::commpage {
 namespace {
@@ -79,8 +83,19 @@ uint64_t frequency() { return kFrequency; }
 uint64_t absolute_time() {
   const uint64_t elapsed = cntvct() - boot_counter;
   if (host_frequency == kFrequency) return kFrequency + elapsed;
+  if (host_frequency == 19200000) return kFrequency + elapsed + (elapsed >> 2);
   return kFrequency + elapsed / host_frequency * kFrequency +
          elapsed % host_frequency * kFrequency / host_frequency;
+}
+
+void update_fast_time(bool allow) {
+  g_fast_time_boot_cnt = boot_counter;
+  uint32_t mode = 0;
+  if (allow) {
+    if (host_frequency == kFrequency) mode = 1;
+    else if (host_frequency == 19200000) mode = 2;
+  }
+  __atomic_store_n(&g_fast_time_mode, mode, __ATOMIC_RELEASE);
 }
 
 void install() {
@@ -130,6 +145,8 @@ void install() {
   put<uint8_t>(rw, 0x0C8, 0);                          // no approximate time
   mprotect(ro, vm::kPage, PROT_READ);
   mprotect(rw, vm::kPage, PROT_READ);  // the guest only reads it; the kernel remaps to write
+  update_fast_time(!(log_on(Log::kTrap) || log_on(Log::kEnter) || log_on(Log::kCaller)) &&
+                   !probes_configured());
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu timebase %llu/%llu",
        (unsigned long long)caps, ncpu, (unsigned long long)mem,
        (unsigned long long)kTimebaseNumer, (unsigned long long)kTimebaseDenom);
