@@ -140,10 +140,24 @@ enum Device {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
         android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
-        if (disp != null) disp.getRealMetrics(dm);
-        else dm = c.getResources().getDisplayMetrics();
-        int w = Math.max(dm.widthPixels, dm.heightPixels);
-        int h = Math.min(dm.widthPixels, dm.heightPixels);
+        int rawW, rawH;
+        if (disp != null) {
+            disp.getRealMetrics(dm);
+            android.view.Display.Mode mode = disp.getMode();
+            if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
+                rawW = mode.getPhysicalWidth();
+                rawH = mode.getPhysicalHeight();
+            } else {
+                rawW = dm.widthPixels;
+                rawH = dm.heightPixels;
+            }
+        } else {
+            dm = c.getResources().getDisplayMetrics();
+            rawW = dm.widthPixels;
+            rawH = dm.heightPixels;
+        }
+        int w = Math.max(rawW, rawH);
+        int h = Math.min(rawW, rawH);
         if (w < 1280 || h < 720) { w = 1920; h = 1080; }
         // Cap width at 2560 while keeping even dimensions and aspect ratio.
         if (w > 2560) {
