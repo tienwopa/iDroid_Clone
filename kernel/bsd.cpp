@@ -138,13 +138,20 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
 }
 
 // Resolves (dirfd, path) to a host path.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out,
+            struct stat* st_out = nullptr, bool* have_st = nullptr) {
+  if (have_st) *have_st = false;
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
-  if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
+  if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_) {
+    if (st_out || have_st)
+      return path::resolve_stat(gpth, follow, host_out, st_out, have_st);
     return path::resolve(gpth, follow, host_out);
+  }
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
+  if (st_out || have_st)
+    return path::resolve_stat(gpth, follow, host_out, st_out, have_st, base);
   return path::resolve(gpth, follow, host_out, nullptr, base);
 }
 
@@ -292,9 +299,15 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   return host(fd);
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
   struct stat st;
-  int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
+  int r;
+  if (pre_st) {
+    st = *pre_st;
+    r = 0;
+  } else {
+    r = follow ? stat(host_path, &st) : lstat(host_path, &st);
+  }
   bool raw;
   uint32_t rdev;
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
@@ -1342,8 +1355,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // file's ACL. No file here has one: its size comes back 0.
       char hp[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
-      Sys r = do_stat(hp, follow, a[1]);
+      struct stat st;
+      bool have_st = false;
+      if (int e = follow ? path::resolve_stat(gstr(a[0]), true, hp, &st, &have_st)
+                         : path::resolve(gstr(a[0]), false, hp))
+        return Sys::fail(e);
+      Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
     }
@@ -1356,8 +1373,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fstatat64: {
       char hp[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
-      return do_stat(hp, follow, a[2]);
+      struct stat st;
+      bool have_st = false;
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp, follow ? &st : nullptr,
+                          follow ? &have_st : nullptr))
+        return Sys::fail(e);
+      return do_stat(hp, follow, a[2], have_st ? &st : nullptr);
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];

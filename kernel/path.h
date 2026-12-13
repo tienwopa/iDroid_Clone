@@ -6,6 +6,8 @@
 #pragma once
 #include <cstddef>
 
+struct stat;
+
 namespace idroid::path {
 
 inline constexpr size_t kMax = 4096;
@@ -30,6 +32,9 @@ int chdir(const char* guest);
 // on the result reports it.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr);
+// Like resolve(), and also returns final lstat metadata when available to skip a second stat().
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base_guest = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.
