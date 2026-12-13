@@ -179,7 +179,8 @@ final class GuestFiles {
      * present) and changes nothing where it is current, so it runs before every boot.
      */
     private static void daemonJobs(Context c, File root) {
-        if (!new File(root, "System/Library/xpc/launchd.plist").exists()) return;
+        if (!new File(root, "System/Library/xpc/launchd.plist").exists()
+                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {

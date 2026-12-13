@@ -255,6 +255,53 @@ func repruneOldRoot(t *testing.T, stamp string) {
 	}
 }
 
+func TestPruneLaunchdCacheRebuildsZeroedOrMissing(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(xpc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	orig := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.chronod.plist": map[string]any{
+				"Label":        "com.apple.chronod",
+				"RunAtLoad":    true,
+				"MachServices": map[string]any{"com.apple.chronod": true},
+			},
+		},
+		"AppExtensions": map[string]any{},
+	}
+	if err := writePlist(cache, orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("initial prune: %v", err)
+	}
+
+	// Zero-filled launchd.plist with matching .launchd.pruned stamp must rebuild from .orig.
+	if err := os.WriteFile(cache, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild zeroed launchd.plist: %v", err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("rebuilt launchd.plist is not a valid binary plist")
+	}
+
+	// Missing launchd.plist with intact .orig and matching stamp must also rebuild.
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatalf("rebuild missing launchd.plist: %v", err)
+	}
+	if !validBinaryPlist(cache) {
+		t.Fatal("rebuilt missing launchd.plist is not a valid binary plist")
+	}
+}
+
 // disableDaemons writes via temp+rename, so a failing update leaves existing overrides intact.
 func TestDisableDaemonsPreservesExistingOnFailure(t *testing.T) {
 	if os.Geteuid() == 0 {

@@ -793,22 +793,26 @@ const (
 	registryTree  = "DeviceTree"
 )
 
-// refreshRegistry makes the root's registry again when an older fwprep made it: from the
-// kept device tree, from a downloaded tree, or by updating the battery service in place.
+// refreshRegistry makes the root's registry again when an older fwprep made it, or when
+// registry.bin is missing or corrupt (e.g. zero-filled after a host crash while its tiny
+// stamp survived): from the kept device tree, from a downloaded tree, or by updating the
+// battery service in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
+	_, regErr := readRegistry(filepath.Join(dir, registryFile))
+	regOK := regErr == nil
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
-		if string(stamp) == stampFor(dt) {
+		if regOK && string(stamp) == stampFor(dt) {
 			return false, nil
 		}
 		return true, writeRegistry(dir, dt, nil)
 	}
-	if err == nil && string(stamp) == registryVersion {
+	if regOK && err == nil && string(stamp) == registryVersion {
 		return false, nil
 	}
 	if tree != "" {
@@ -816,6 +820,9 @@ func refreshRegistry(root, tree string) (bool, error) {
 	}
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
+	}
+	if !regOK {
+		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
 	case "", "1\n", "2\n", "3\n", "4\n", "5\n":
@@ -879,9 +886,19 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	_, writeErr := tmp.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		// Flush data extents before rename so a sudden host crash or kernel panic
+		// cannot leave a renamed multi-MB file (launchd.plist, registry.bin) with
+		// zero-filled blocks while its small version stamp survives (#1200, #1026).
+		syncErr = tmp.Sync()
+	}
 	closeErr := tmp.Close()
 	if writeErr != nil {
 		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
 	}
 	if closeErr != nil {
 		return closeErr

@@ -452,8 +452,9 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 		t.Fatalf("rebuilt macOS registry missing housing-color or syscfg-v2-data")
 	}
 
-	// Second refresh with matching mac-2 stamp must be a no-op and leave registry.bin untouched.
-	sentinel := []byte("keep-current-mac-2-registry")
+	// Second refresh with matching mac-2 stamp and a valid registry.bin must be a no-op
+	// and leave registry.bin untouched.
+	sentinel := serializeRegistry(nodeValue(&regNode{name: "keep-current-mac-2-registry"}))
 	if err := os.WriteFile(filepath.Join(dir, registryFile), sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -462,5 +463,39 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, registryFile)); err != nil || !bytes.Equal(got, sentinel) {
 		t.Fatalf("second refresh modified registry.bin: %q (%v)", got, err)
+	}
+}
+
+func TestRefreshRegistryRebuildsCorruptOrMissing(t *testing.T) {
+	root := t.TempDir()
+	tree := filepath.Join(t.TempDir(), "DeviceTree")
+	if err := os.WriteFile(tree, tinyTree(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installRegistry(root, tree); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(root, registryDir, registryFile)
+
+	// Zero-filled registry.bin with matching registry.version must rebuild from kept DeviceTree.
+	if err := os.WriteFile(regPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("zeroed registry.bin: made=%v, err=%v (want rebuild)", made, err)
+	}
+	if _, err := readRegistry(regPath); err != nil {
+		t.Fatalf("rebuilt registry.bin invalid: %v", err)
+	}
+
+	// Missing registry.bin with matching registry.version must also rebuild from kept DeviceTree.
+	if err := os.Remove(regPath); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("missing registry.bin: made=%v, err=%v (want rebuild)", made, err)
+	}
+	if _, err := readRegistry(regPath); err != nil {
+		t.Fatalf("rebuilt missing registry.bin invalid: %v", err)
 	}
 }
