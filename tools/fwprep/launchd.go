@@ -642,7 +642,10 @@ func jobCmd(args []string) error {
 		if err := refreshMacCachePatches(*root); err != nil {
 			return err
 		}
-		return refreshMacLoginHint(*root)
+		if err := refreshMacLoginHint(*root); err != nil {
+			return err
+		}
+		return refreshMacDefaultWallpaper(*root)
 	}
 	// A root prepared by an older fwprep gets this one's daemon lists without a firmware
 	// install. The disabled overrides first, then the cache, which is made again from .orig
