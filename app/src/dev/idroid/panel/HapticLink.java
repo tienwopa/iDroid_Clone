@@ -89,9 +89,9 @@ final class HapticLink implements Closeable {
                     }
                     // As it starts, iOS takes the charger it finds for one plugged in just now, and
                     // vibrates for it, up to a second after the Home Screen is there: none of that.
-                    // (The driver connects again for as long as the actuator runs.)
-                    if (peer.getPeerCredentials().getUid() == android.os.Process.myUid()
-                            && HomeReady.isSince(app, STARTED_MS))
+                    // play() drains and discards records until the Home Screen guard opens, then
+                    // starts detection fresh on that same connection.
+                    if (peer.getPeerCredentials().getUid() == android.os.Process.myUid())
                         play(peer.getFileDescriptor());
                 } catch (ErrnoException | IOException e) {  // this connection's: the next may do
                     Log.w(TAG, "haptic link", e);
@@ -107,27 +107,37 @@ final class HapticLink implements Closeable {
         }
     }
 
-    /** One connection's haptics, until it ends. */
+    /** One connection's haptics, until it ends. Records arriving before the Home Screen
+     *  guard opens are read and discarded as they come (never queued for playback), and
+     *  detection starts fresh from the first record after the guard; a 30 s deadline stops
+     *  a boot that never reaches the guard from pinning this thread on the connection. */
     private void play(FileDescriptor fd) throws ErrnoException {
-        HapticDetector detector = new HapticDetector(RATE, haptics);
+        HapticDetector detector = null;
+        long deadline = System.currentTimeMillis() + 30_000;
         byte[] record = new byte[1 << 14];  // an IO cycle is 256 samples, 4096 at most
         StructPollfd poll = new StructPollfd();
         poll.fd = fd;
         poll.events = (short) OsConstants.POLLIN;
         try {
             while (!closed) {
-                if (Os.poll(new StructPollfd[] {poll}, detector.active() ? STOPPED_MS : -1) == 0) {
-                    detector.end();
+                if (detector == null) {
+                    if (HomeReady.isSince(app, STARTED_MS))
+                        detector = new HapticDetector(RATE, haptics);
+                    else if (System.currentTimeMillis() > deadline) return;
+                }
+                int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
+                if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
+                    if (detector != null) detector.end();
                     continue;
                 }
                 int n = Os.read(fd, record, 0, record.length);
                 if (n <= 0) return;
-                detector.feed(record, n);
+                if (detector != null) detector.feed(record, n);
             }
         } catch (java.io.InterruptedIOException e) {
             // The connection ends with it.
         } finally {
-            detector.end();
+            if (detector != null) detector.end();
         }
     }
 }
