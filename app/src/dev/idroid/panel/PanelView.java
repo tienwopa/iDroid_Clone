@@ -84,6 +84,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final boolean watch;
     private final boolean mac;
     private static final float WATCH_FILL = 0.70f;
+    /**
+     * How far the guest's shape may be from the window's and still have the panel filled whole.
+     * Within it the longer side overflows by a few pixels of a phone's screen; a freeform
+     * window or a tablet differs by more, and is fitted, as every window was before this.
+     */
+    private static final float FILL_ASPECT_SLACK = 0.05f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
     /**
@@ -350,7 +356,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /** The panel's rectangle: as large as fits, in the middle. */
+    /**
+     * The panel's rectangle: as large as fits, in the middle; or, where the guest's shape and
+     * the window's differ by a hair, the whole window, the overflow clipped.
+     */
     private void layoutScreen(int width, int height) {
         float aspect = defaultAspect;
         int panelWidth = 0, panelHeight = 0;
@@ -378,7 +387,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hostSize = 0;
             }
         }
-        float w = Math.min(width, height * aspect), h;
+        // A phone's panel is the iPhone's shape, and the phone's own is not quite: 1170x2532
+        // (0.4621) on a 1256x2760 screen (0.4551). Fitted, that leaves a black band top and
+        // bottom (21 px of the 2760 here); filled instead, the picture keeps the whole window
+        // and the few pixels that overflow come off the sides equally (about 10 px of 1256,
+        // inside the margin iOS keeps clear of controls). A window of another shape, where the
+        // overflow would be a part of the picture and not a few pixels, is fitted as before.
+        boolean fill = !watch && fillsWhole((float) width / height, aspect);
+        float w = fill ? Math.max(width, height * aspect) : Math.min(width, height * aspect), h;
         if (watch) {
             w *= WATCH_FILL;
             if (panelWidth == 0) panelWidth = Device.WATCH.panelWidth;
@@ -408,6 +424,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         placeLayer();
         Runnable told = onLayout;
         if (told != null) post(told);
+    }
+
+    /**
+     * Whether the window's shape and the panel's are near enough that filling the window takes
+     * only a few pixels off the longer side: within FILL_ASPECT_SLACK of each other. Beyond
+     * that the panel is fitted to the window instead. No part of the view, so it is read (and
+     * checked) on its own.
+     */
+    static boolean fillsWhole(float windowAspect, float panelAspect) {
+        if (!(windowAspect > 0) || !(panelAspect > 0)) return false;
+        return Math.abs(windowAspect / panelAspect - 1) <= FILL_ASPECT_SLACK;
     }
 
     /**
