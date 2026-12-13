@@ -4,6 +4,7 @@
 
 #include <asm/sigcontext.h>
 #include <cstdint>
+#include <cstdio>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <fcntl.h>
@@ -33,6 +34,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -601,6 +603,131 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   memcpy(out + head, st, sizeof st);
   *count = head + kWords;
   return 0;
+}
+
+namespace {
+
+// The CPU times (nanoseconds) and Mach run state of host thread `tid` of this process,
+// from /proc. False if it cannot be read (the thread is gone, or not yet there).
+bool thread_proc_stat(int32_t tid, uint64_t* user_ns, uint64_t* sys_ns, int32_t* run_state) {
+  char path[48];
+  snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char text[512];
+  ssize_t got = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (got <= 0) return false;
+  text[got] = 0;
+  // pid (comm) state ppid ... utime is field 14, stime 15: the comm may hold spaces and
+  // parentheses, so count from its last ')'.
+  const char* p = strrchr(text, ')');
+  if (!p || p[1] != ' ') return false;
+  char state = p[2];
+  unsigned long long ut = 0, st = 0;
+  if (sscanf(p + 3, " %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2) return false;
+  long hz = sysconf(_SC_CLK_TCK);
+  if (hz <= 0) hz = 100;
+  *user_ns = ut * 1000000000ull / static_cast<unsigned long long>(hz);
+  *sys_ns = st * 1000000000ull / static_cast<unsigned long long>(hz);
+  switch (state) {
+    case 'R': *run_state = 1; break;  // TH_STATE_RUNNING
+    case 'D': *run_state = 4; break;  // TH_STATE_UNINTERRUPTIBLE
+    case 'T': case 't': *run_state = 2; break;  // TH_STATE_STOPPED
+    case 'Z': case 'X': *run_state = 5; break;  // TH_STATE_HALTED
+    default: *run_state = 3; break;  // TH_STATE_WAITING
+  }
+  return true;
+}
+
+}  // namespace
+
+// The flavors and their layouts are those of XNU's interface, osfmk/mach/thread_info.h and
+// osfmk/mach/policy.h: a reply is a count of 32-bit words, 64-bit fields in two of them.
+int thread_info_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
+  // Every thread here is a timeshare thread at the default user priority: policies set
+  // are hints (thread_policy_set), as thread_policy_get reports. A thread port of this
+  // process not found among the live threads is one whose thread has not yet registered
+  // its port (pthread_create returns first) or one of another process: it gets the same
+  // answer, running with no time used yet, rather than an error a caller takes as the
+  // thread not being there (H264SW's worker pool does, and then crashes tearing it down).
+  ThreadHost* th = live_find(port);
+  switch (flavor) {
+    case 3: {  // THREAD_BASIC_INFO (thread_basic_info_data_t): user_time and system_time
+               // (time_value_t: seconds, microseconds), cpu_usage, policy, run_state, flags,
+               // suspend_count, sleep_time
+      constexpr uint32_t kWords = 10;
+      if (*count < kWords) return 4;  // KERN_INVALID_ARGUMENT
+      uint64_t user_ns = 0, sys_ns = 0;
+      int32_t run_state = 1;
+      if (th) thread_proc_stat(th->host_tid, &user_ns, &sys_ns, &run_state);  // else: running, no time
+      int32_t suspended = th ? load(&th->suspend_count) : 0;
+      if (suspended > 0 && run_state != 5) run_state = 2;  // TH_STATE_STOPPED
+      uint64_t user_us = user_ns / 1000, sys_us = sys_ns / 1000;
+      int32_t info[kWords] = {
+          static_cast<int32_t>(user_us / 1000000), static_cast<int32_t>(user_us % 1000000),
+          static_cast<int32_t>(sys_us / 1000000), static_cast<int32_t>(sys_us % 1000000),
+          0,          // cpu_usage (of TH_USAGE_SCALE): not sampled here
+          1,          // POLICY_TIMESHARE
+          run_state,
+          0,          // flags: not idle, not swapped
+          suspended < 0 ? 0 : suspended,
+          0};         // sleep_time
+      memcpy(out, info, sizeof info);
+      *count = kWords;
+      return 0;
+    }
+    case 4: {  // THREAD_IDENTIFIER_INFO (thread_identifier_info_data_t): thread_id,
+               // thread_handle, dispatch_qaddr (u64 each)
+      constexpr uint32_t kWords = 6;
+      if (*count < kWords) return 4;
+      if (!th) return 4;  // the identity is only known for this process's registered threads
+      // thread_id is the one thread_selfid gives the thread itself (its host thread's id),
+      // thread_handle its thread pointer (TPIDRRO_EL0, as XNU's cthread_self) and
+      // dispatch_qaddr the address of its TSD slot for the current dispatch queue (the
+      // offset bsdthread_register gave), as XNU's thread_dispatchqaddr: a caller that knows
+      // the thread reads the queue it runs there.
+      const uint64_t qaddr = th->tsd ? th->tsd + threads::g_reg.dispatch_queue_offset : 0;
+      uint64_t info[3] = {static_cast<uint64_t>(th->host_tid), th->tsd, qaddr};
+      memcpy(out, info, sizeof info);
+      *count = kWords;
+      return 0;
+    }
+    case 5: {  // THREAD_EXTENDED_INFO (thread_extended_info_data_t): pth_user_time,
+               // pth_system_time (u64, ns), cpu_usage,
+               // policy, run_state, flags, sleep_time, curpri, priority, maxpriority,
+               // pth_name[64]
+      constexpr uint32_t kWords = 28;
+      if (*count < kWords) return 4;
+      uint64_t times[2] = {};
+      int32_t run_state = 1;
+      if (th) thread_proc_stat(th->host_tid, &times[0], &times[1], &run_state);
+      int32_t suspended = th ? load(&th->suspend_count) : 0;
+      if (suspended > 0 && run_state != 5) run_state = 2;
+      int32_t words[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
+      char name[64] = {};  // no name: guest thread names are not kept here
+      memcpy(out, times, sizeof times);
+      memcpy(out + 4, words, sizeof words);
+      memcpy(out + 12, name, sizeof name);
+      *count = kWords;
+      return 0;
+    }
+    case 10: {  // THREAD_SCHED_TIMESHARE_INFO (policy_timeshare_info_data_t): max_priority,
+                // base_priority, cur_priority, depressed, depress_priority
+      constexpr uint32_t kWords = 5;
+      if (*count < kWords) return 4;
+      int32_t info[kWords] = {63 /*MAXPRI_USER*/, 31 /*BASEPRI_DEFAULT*/, 31, 0, 0};
+      memcpy(out, info, sizeof info);
+      *count = kWords;
+      return 0;
+    }
+    case 11:  // THREAD_SCHED_RR_INFO
+    case 12:  // THREAD_SCHED_FIFO_INFO: not the policy of any thread here
+      return 16;  // KERN_INVALID_POLICY, as XNU for a timeshare thread
+    default:
+      logf("ikernel: thread_info: flavor %u count %u", flavor, *count);
+      return 4;
+  }
 }
 
 void thread_retire() {

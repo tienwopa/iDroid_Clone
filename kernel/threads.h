@@ -20,6 +20,7 @@ struct Registration {
   uint64_t thread_start, wqthread, pthread_size;
   uint32_t tsd_offset;
   uint32_t mach_thread_self_offset;  // the kernel stores the thread port in this TSD slot
+  uint64_t dispatch_queue_offset;    // the TSD slot of the thread's current dispatch queue
 };
 extern Registration g_reg;
 

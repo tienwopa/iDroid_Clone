@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -31,6 +32,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "scaler.h"
 #include "shm.h"
 #include "signals.h"
 #include "shm.h"
@@ -1292,15 +1294,140 @@ struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
 };
+// One of a swap's layers: its surface, the rectangle of it shown and where on the panel, in
+// pixels (x, y, width, height; a zero width is the whole surface, or the whole panel).
+struct SwapLayer {
+  uint32_t surface;
+  uint32_t src[4], dst[4];
+  // A reference to the surface from SwapEnd until the swap is off the glass, as the display
+  // takes one: the compositor may let go of a video's frame once it has given it.
+  std::shared_ptr<void> held;
+  bool ycbcr = false;  // the surface is YCbCr the scaler reads: a video's frames
+};
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
+  std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
+
+// The surface the panel shows for a swap. A phone's display pipe scans out up to four layers,
+// each scaled from its rectangle into its place on the panel, YCbCr or RGB: QuartzCore gives
+// it a video's frames as a layer of their own ("detached"), with nothing else in the swap
+// where nothing covers them. The host shows one RGB picture: a swap with such a layer is put
+// together here, as the display pipe blends its layers, in a surface of the framebuffer's
+// own (one of a few, so the one the host still shows is not written); any other shows its
+// surface, as before.
+class Composer {
+ public:
+  // Whether `swap` is put together here, in a surface of the framebuffer's: one with a
+  // YCbCr layer, a video's frames, which the host cannot show (any other shows the swap's own
+  // surface).
+  static bool composes(const Swap& swap) {
+    for (const SwapLayer& l : swap.layers)
+      if (l.ycbcr) return true;
+    return false;
+  }
+
+  // The surface to show for `swap`: its own where it is one, 0 where there is nothing to show.
+  uint32_t shown(const Swap& swap) {
+    if (!composes(swap)) return swap.surface;
+    std::lock_guard<std::mutex> hold(lock_);
+    if (pid_ != getpid()) {  // a fork's: its parent's surfaces are its parent's to write
+      pid_ = getpid();
+      for (Target& t : targets_) t = {};
+    }
+    Target& t = targets_[next_];
+    if (!t.id && !make(&t)) return swap.surface;
+    next_ = (next_ + 1) % kTargets;
+    iosurface::cpu_writes(t.id);
+    bool first = true;
+    for (const SwapLayer& l : swap.layers) {
+      iosurface::Props lp;
+      void* base;
+      if (!iosurface::hold(l.surface, &lp, &base)) continue;
+      if (!scaler::knows(lp)) {
+        ILOG(kMissing, "framebuffer: swap %u layer surface %u of format %#x is not shown", swap.id, l.surface,
+             lp.pixel_format);
+        iosurface::unhold(l.surface);
+        continue;
+      }
+      scaler::Rect from{float(l.src[0]), float(l.src[1]), float(l.src[2]), float(l.src[3])};
+      if (!l.src[2] || !l.src[3]) from = {0, 0, float(lp.width), float(lp.height)};
+      from.w = std::min(from.w, float(lp.width) - from.x), from.h = std::min(from.h, float(lp.height) - from.y);
+      scaler::Box to{l.dst[0], l.dst[1], l.dst[2], l.dst[3]};
+      if (!to.w || !to.h) to = {0, 0, uint32_t(t.p.width), uint32_t(t.p.height)};
+      if (from.w > 0 && from.h > 0 && to.x < t.p.width && to.y < t.p.height) {
+        to.w = std::min<uint32_t>(to.w, uint32_t(t.p.width) - to.x);
+        to.h = std::min<uint32_t>(to.h, uint32_t(t.p.height) - to.y);
+        iosurface::cpu_reads(l.surface);
+        // The bottom layer lies on black (the target is one of a swap some frames back: what
+        // it showed there is gone); those above it over what is below.
+        if (first) black_around(t, to);
+        scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
+        first = false;
+      }
+      iosurface::unhold(l.surface);
+    }
+    if (first) black_around(t, {0, 0, 0, 0});  // no layer shown: all of it black
+    return t.id;
+  }
+
+ private:
+  static constexpr int kTargets = 3;
+  struct Target {
+    uint32_t id = 0;
+    iosurface::Props p{};
+    uint8_t* base = nullptr;
+  };
+
+  // Makes the target black but for `inside` (in it), which the bottom layer covers.
+  static void black_around(const Target& t, scaler::Box inside) {
+    const uint64_t row = t.p.width * 4;
+    for (uint32_t y = 0; y < t.p.height; ++y) {
+      uint8_t* r = t.base + y * t.p.bytes_per_row;
+      if (y < inside.y || y >= inside.y + inside.h || !inside.w) {
+        memset(r, 0, row);
+        continue;
+      }
+      memset(r, 0, uint64_t(inside.x) * 4);
+      memset(r + uint64_t(inside.x + inside.w) * 4, 0, row - uint64_t(inside.x + inside.w) * 4);
+    }
+  }
+
+  static bool make(Target* t) {
+    iosurface::Props p{};
+    p.width = kPanelWidth, p.height = kPanelHeight;
+    p.pixel_format = 0x42475241;  // 'BGRA'
+    p.bytes_per_element = 4, p.element_width = 1, p.element_height = 1;
+    std::vector<uint64_t> out;
+    std::vector<uint8_t> reply;
+    if (iosurface::method(0, {}, std::string(), &p, out, reply) || reply.size() < 0x1c) {
+      ILOG(kMissing, "framebuffer: no surface to put a swap's layers together in");
+      return false;
+    }
+    uint32_t id;
+    memcpy(&id, reply.data() + 0x18, 4);
+    void* base;
+    if (!iosurface::hold(id, &t->p, &base)) return false;
+    if (!scaler::knows(t->p)) {  // (as made: never)
+      iosurface::unhold(id);
+      return false;
+    }
+    t->id = id, t->base = static_cast<uint8_t*>(base);
+    return true;
+  }
+
+  std::mutex lock_;
+  int pid_ = 0;
+  int next_ = 0;
+  Target targets_[kTargets];
+};
+Composer g_composer;
 
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
@@ -1376,7 +1503,16 @@ void* show_swaps(void*) {
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
     bool copied = false;
-    if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    // A swap put together here is a copy as well, made before it is shown: the swap before's
+    // surfaces are off the glass as the copy starts. (The compositor's next frame, which the
+    // copy's reading of a surface the GPU draws waits for, may wait for them.)
+    const bool composed = Composer::composes(swap);
+    if (composed) {
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
+    }
+    if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown, true, &copied, swap.queued_ns);
+    copied = copied || composed;
     if (log_on(Log::kFrames)) frames_note(taken_ms, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
@@ -1419,7 +1555,7 @@ void swap_end(Swap swap) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
     if (swap.waits.empty() && swap.signals.empty()) {
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
     g_swaps.clear();
@@ -1427,7 +1563,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
     pthread_detach(thread);
@@ -1444,8 +1580,11 @@ void reset_after_fork() {
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_swaps_changed) std::condition_variable();
-  g_swaps.clear();
+  // (Left, not cleared: the references their layers hold are the parent's to give back.)
+  new (&g_swaps) std::deque<Swap>();
   g_swaps_pid = 0;
+  // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
+  new (&g_composer) Composer();
 }
 
 namespace {
@@ -2813,6 +2952,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           obytes = so;
           inband_out = static_cast<uint32_t>(so.size());
         }
+      } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
+        out.ret = scaler::method(selector, inband);
+        if (out.ret) return true;
       } else if (cls == "IOSurfaceRoot" && async) {
         // Notification registrations (surface events for this client): accepted, never
         // fired.
@@ -2897,6 +3039,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             swap.surface = ids[l];
           }
+          // Each layer's rectangles: the part of its surface shown at 0xac and where on the
+          // panel at 0x10c, 16 bytes a layer (x, y, width, height).
+          if (inband.size() >= 0x14c)
+            for (int l = 0; l < 4; ++l) {
+              if (!ids[l + 1]) continue;
+              SwapLayer layer{ids[l + 1], {}, {}, nullptr, false};
+              memcpy(layer.src, inband.data() + 0xac + 0x10 * l, 16);
+              memcpy(layer.dst, inband.data() + 0x10c + 0x10 * l, 16);
+              iosurface::Props lp;
+              void* base;
+              const uint32_t id = layer.surface;
+              if (iosurface::hold(id, &lp, &base)) {
+                layer.held = std::shared_ptr<void>(base, [id](void*) { iosurface::unhold(id); });
+                layer.ycbcr = lp.plane_count != 0 && scaler::knows(lp);
+              }
+              swap.layers.push_back(layer);
+            }
           if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
