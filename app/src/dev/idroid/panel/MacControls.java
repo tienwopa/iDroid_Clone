@@ -6,6 +6,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -52,9 +53,11 @@ final class MacControls extends FrameLayout {
     private final InputSink inputSink;
     private final View keyBar;
     private final TextView toggleBtn;
+    private final TextView externalBtn;
     private TextView ctrlBtn, altBtn, cmdBtn;
     private boolean ctrlLatched, altLatched, cmdLatched;
     private boolean keyboardOpen;
+    private Runnable onExternalToggle;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
         super(context);
@@ -111,6 +114,43 @@ final class MacControls extends FrameLayout {
         btnLp.rightMargin = dp(14);
         btnLp.bottomMargin = dp(14);
         addView(toggleBtn, btnLp);
+
+        externalBtn = new TextView(context);
+        externalBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        externalBtn.setSingleLine(true);
+        externalBtn.setEllipsize(TextUtils.TruncateAt.END);
+        externalBtn.setMaxWidth(dp(240));
+        externalBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        externalBtn.setVisibility(GONE);
+        externalBtn.setOnClickListener(v -> {
+            if (onExternalToggle != null) onExternalToggle.run();
+        });
+        LayoutParams extLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        extLp.leftMargin = dp(14);
+        extLp.bottomMargin = dp(14);
+        addView(externalBtn, extLp);
+    }
+
+    void setOnExternalToggle(Runnable r) {
+        onExternalToggle = r;
+    }
+
+    void setExternalDisplay(boolean available, boolean active, String label) {
+        if (!available) {
+            externalBtn.setVisibility(GONE);
+            return;
+        }
+        externalBtn.setVisibility(VISIBLE);
+        if (active) {
+            externalBtn.setText(label != null && !label.isEmpty() ? label : "External");
+            externalBtn.setTextColor(0xFFF5F5F7);
+            externalBtn.setBackground(pill(0x991C1C1E, dp(18)));
+        } else {
+            externalBtn.setText("Use external");
+            externalBtn.setTextColor(0xFFAEAEB2);
+            externalBtn.setBackground(pill(0x992C2C2E, dp(18)));
+        }
     }
 
     boolean isKeyboardOpen() {

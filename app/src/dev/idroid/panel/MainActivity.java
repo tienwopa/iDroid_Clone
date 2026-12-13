@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
+    private MacExternalDisplay macExternal;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -57,6 +58,9 @@ public final class MainActivity extends Activity {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         macControls = new MacControls(this, () -> link);
+        macExternal = new MacExternalDisplay(this, panel, macControls::setExternalDisplay,
+                macControls::handleKeyEvent);
+        macControls.setOnExternalToggle(macExternal::toggle);
         all.addView(macControls);
         return all;
     }
@@ -470,6 +474,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (macExternal != null) macExternal.start();
     }
 
     /**
@@ -576,6 +581,7 @@ public final class MainActivity extends Activity {
         if (sound != null) sound.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
+        if (macExternal != null) macExternal.stop();
         link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();

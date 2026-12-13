@@ -60,6 +60,9 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 // takes g_client_lock, since the compositor can also call it during a transaction.
 static pthread_mutex_t g_client_lock = PTHREAD_MUTEX_INITIALIZER;
 // Guarded by g_lock.
+static ANativeWindow* g_window;      // the host window of g_parent (null when g_parent is a SurfaceView's)
+static ASurfaceControl* g_parent;    // what the layer lies on
+static int g_parent_owned;           // g_parent is ours (a window host layer), not the view's
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
 static int g_shown = 1;                       // the panel is on
@@ -609,24 +612,6 @@ static void* listen_main(void* arg) {
   return NULL;
 }
 
-static ASurfaceControl* create_panel(JNIEnv* env, jobject surface, jobject parent) {
-  if (parent) {
-    // Android 14 added the bridge from SurfaceView.getSurfaceControl().
-    ASurfaceControl* (*from_java)(JNIEnv*, jobject) = dlsym(RTLD_DEFAULT, "ASurfaceControl_fromJava");
-    if (from_java) {
-      ASurfaceControl* view = from_java(env, parent);
-      ASurfaceControl* panel = ASurfaceControl_create(view, "iDroid panel");
-      ASurfaceControl_release(view);
-      if (panel) return panel;
-    }
-  }
-  ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
-  if (!window) return NULL;
-  ASurfaceControl* panel = ASurfaceControl_createFromWindow(window, "iDroid panel");
-  ANativeWindow_release(window);
-  return panel;
-}
-
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
                                                                    jobject parent) {
@@ -637,31 +622,102 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     if (g_on_frame_size == NULL) (*env)->ExceptionClear(env);  // no such method: the panel stays as it is
   }
   pthread_mutex_lock(&g_lock);
-  if (g_layer) {
-    ASurfaceTransaction* t = ASurfaceTransaction_create();
-    SetBufferWithRelease set = buffer_release_api();
-    if (set && g_on_screen) set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
-    ASurfaceTransaction_reparent(t, g_layer->control, NULL);
-    if (!set && g_on_screen && g_client >= 0) {
-      // Removing the layer is the transaction that releases its last buffer.
-      struct Shown* shown = malloc(sizeof *shown);
-      *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+  // The parent the layer lies on: the view's own control (Android 14's bridge from
+  // SurfaceView.getSurfaceControl()), else a host layer of ours on the window.
+  ANativeWindow* new_window = NULL;
+  ASurfaceControl* new_parent = NULL;
+  int new_owned = 0;
+  if (surface) {
+    if (parent) {
+      ASurfaceControl* (*from_java)(JNIEnv*, jobject) = dlsym(RTLD_DEFAULT, "ASurfaceControl_fromJava");
+      if (from_java) new_parent = from_java(env, parent);
     }
+    if (!new_parent) {
+      new_window = ANativeWindow_fromSurface(env, surface);
+      if (new_window) new_parent = ASurfaceControl_createFromWindow(new_window, "iDroid panel host");
+      if (new_parent) new_owned = 1;
+      else if (new_window) { ANativeWindow_release(new_window); new_window = NULL; }
+    }
+  }
+  if (g_layer && new_parent) {
+    // Move the live buffer-bearing layer onto the new output parent atomically so an
+    // active or idle frame keeps its buffer ownership and fences across display switches.
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    if (new_owned) {
+      ASurfaceTransaction_setVisibility(t, new_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+      ASurfaceTransaction_setZOrder(t, new_parent, 1);
+    }
+    ASurfaceTransaction_reparent(t, g_layer->control, new_parent);
+    if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
+    g_rate_set = 0;  // a new display surface may target a different refresh rate
+    set_shown(t);
+    set_rate(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
-    layer_drop(g_layer);
+    if (g_parent) ASurfaceControl_release(g_parent);
+    if (g_window) ANativeWindow_release(g_window);
+    g_parent = new_parent;
+    g_window = new_window;
+    g_parent_owned = new_owned;
+  } else {
+    if (g_layer) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      SetBufferWithRelease set = buffer_release_api();
+      if (set && g_on_screen) set(t, g_layer->control, NULL, -1, NULL, on_buffer_release);
+      ASurfaceTransaction_reparent(t, g_layer->control, NULL);
+      if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
+      if (!set && g_on_screen && g_client >= 0) {
+        // Removing the layer is the transaction that releases its last buffer.
+        struct Shown* shown = malloc(sizeof *shown);
+        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      }
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+      layer_drop(g_layer);
+      g_layer = NULL;
+    } else if (g_parent && g_parent_owned) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      ASurfaceTransaction_reparent(t, g_parent, NULL);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
+    if (g_parent) {
+      ASurfaceControl_release(g_parent);
+      g_parent = NULL;
+    }
+    if (g_window) {
+      ANativeWindow_release(g_window);
+      g_window = NULL;
+    }
+    g_parent_owned = 0;
+    g_on_screen = 0;
+    if (new_parent) {
+      ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
+      if (control) {
+        g_layer = calloc(1, sizeof *g_layer);
+        g_layer->control = control;
+        g_layer->holds = 1;
+        g_parent = new_parent;
+        g_window = new_window;
+        g_parent_owned = new_owned;
+        if (new_owned) {
+          ASurfaceTransaction* t = ASurfaceTransaction_create();
+          ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+          ASurfaceTransaction_setZOrder(t, g_parent, 1);
+          ASurfaceTransaction_apply(t);
+          ASurfaceTransaction_delete(t);
+        }
+      } else {
+        ASurfaceControl_release(new_parent);
+        if (new_window) ANativeWindow_release(new_window);
+      }
+    } else if (new_window) {
+      ANativeWindow_release(new_window);
+    }
+    g_rate_set = 0;  // a new layer has no rate yet
   }
-  g_layer = NULL;
-  ASurfaceControl* control = surface ? create_panel(env, surface, parent) : NULL;
-  if (control) {
-    g_layer = calloc(1, sizeof *g_layer);
-    g_layer->control = control;
-    g_layer->holds = 1;
-  }
-  g_rate_set = 0;  // a new layer has no rate yet
-  g_on_screen = 0;
   send_showing();
   if (!g_started) {
     g_started = 1;
