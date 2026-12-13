@@ -206,7 +206,7 @@ public final class SettingsActivity extends Activity {
             LinearLayout screen = group(getString(R.string.phone_display));
             row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
                     v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), display.scale + "× · " + display.mode(),
+            row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
@@ -292,15 +292,20 @@ public final class SettingsActivity extends Activity {
                 .show();
     }
 
+    private String qualityLabel(PhoneDisplay mode) {
+        return mode.quality == PhoneDisplay.AUTO ? getString(R.string.phone_quality_auto)
+                : mode.scale + "× · " + mode.mode();
+    }
+
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3};
+        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.scale)) checked = i;
-            PhoneDisplay mode = zoom ? new PhoneDisplay(n, current.scale) : new PhoneDisplay(current.points, n);
-            labels[i] = zoom ? getString(R.string.phone_points, n) : n + "× · " + mode.mode();
+            if (n == (zoom ? current.points : current.quality)) checked = i;
+            labels[i] = zoom ? getString(R.string.phone_points, n)
+                    : qualityLabel(new PhoneDisplay(current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
