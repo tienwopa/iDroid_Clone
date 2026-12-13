@@ -437,7 +437,7 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First refresh upgrades mac-1 -> mac-2 from the retained DeviceTree without a fallback path.
+	// First refresh upgrades mac-1 -> current macRegistryVersion from the retained DeviceTree without a fallback path.
 	if made, err := refreshRegistry(root, ""); err != nil || !made {
 		t.Fatalf("mac-1 upgrade: made=%v, err=%v", made, err)
 	}
@@ -448,12 +448,35 @@ func TestRefreshMacRegistryUpgradesFromMac1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(rebuilt, []byte("housing-color")) || !bytes.Contains(rebuilt, []byte("syscfg-v2-data")) {
-		t.Fatalf("rebuilt macOS registry missing housing-color or syscfg-v2-data")
+	for _, want := range []string{"housing-color", "syscfg-v2-data", "AppleSmartBattery", "IOPMPowerSource"} {
+		if !bytes.Contains(rebuilt, []byte(want)) {
+			t.Fatalf("rebuilt macOS registry missing %q", want)
+		}
 	}
 
-	// Second refresh with matching mac-2 stamp must be a no-op and leave registry.bin untouched.
-	sentinel := []byte("keep-current-mac-2-registry")
+	// An existing mac-2 root also upgrades to mac-3 with AppleSmartBattery.
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("mac-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte("old-mac-2-registry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("mac-2 upgrade: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != macRegistryVersion {
+		t.Fatalf("stamp after mac-2 upgrade = %q (%v), want %q", b, err, macRegistryVersion)
+	}
+	rebuilt2, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rebuilt2, []byte("AppleSmartBattery")) || !bytes.Contains(rebuilt2, []byte("IOPMPowerSource")) {
+		t.Fatalf("mac-2 upgraded registry missing AppleSmartBattery or IOPMPowerSource")
+	}
+
+	// Second refresh with matching stamp must be a no-op and leave registry.bin untouched.
+	sentinel := []byte("keep-current-mac-registry")
 	if err := os.WriteFile(filepath.Join(dir, registryFile), sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
