@@ -580,7 +580,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.remoted":                          true,
 	"com.apple.CSCSupportd":                      true,
 	"com.apple.clocksyncd":                       true,
-	"com.apple.powerd":                           true,
 	"com.apple.AppSSODaemon":                     true,
 	"com.apple.AppSSOAgent.login":                true,
 	"com.apple.timed":                            true,
@@ -779,7 +778,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-3\n"
+const macLaunchdPruneVersion = "mac-4\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -790,6 +789,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
+	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -798,6 +800,28 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
+// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
+// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
+func disableMacBluetoothAudioPlugin(root string) error {
+	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 // refreshMacLaunchd re-runs macOS launchd pruning on an existing root when the offline

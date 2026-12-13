@@ -792,6 +792,7 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		"System/Library/LaunchAgents",
 		"Library/LaunchAgents",
 		"Library/Application Support/iDroid",
+		"System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver/Contents",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
 			t.Fatal(err)
@@ -818,6 +819,10 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		"LaunchDaemons": map[string]any{
 			"/System/Library/LaunchDaemons/com.apple.WindowServer.plist": map[string]any{
 				"Label": "com.apple.WindowServer", "RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.powerd.plist": map[string]any{
+				"Label": "com.apple.powerd", "KeepAlive": true,
+				"MachServices": map[string]any{"com.apple.PowerManagement.control": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.airportd.plist": map[string]any{
 				"Label": "com.apple.airportd", "MachServices": map[string]any{"com.apple.airportd": true},
@@ -902,6 +907,12 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	if lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"] == nil {
 		t.Error("WindowServer was unexpectedly removed")
 	}
+	pd, _ := lds["/System/Library/LaunchDaemons/com.apple.powerd.plist"].(map[string]any)
+	if pd == nil {
+		t.Error("com.apple.powerd was unexpectedly removed")
+	} else if _, hasKeepAlive := pd["KeepAlive"]; hasKeepAlive {
+		t.Error("expected KeepAlive stripped from com.apple.powerd (on-demand via MachServices)")
+	}
 	if lds["/System/Library/LaunchAgents/com.apple.Finder.plist"] == nil {
 		t.Error("Finder was unexpectedly removed")
 	}
@@ -916,6 +927,13 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
 			t.Errorf("expected %s removed after refresh (err=%v)", removed, err)
 		}
+	}
+
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")); !os.IsNotExist(err) {
+		t.Errorf("expected BTAudioHALPlugin.driver moved out of HAL dir (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled/BTAudioHALPlugin.driver")); err != nil {
+		t.Errorf("expected BTAudioHALPlugin.driver archived under HAL.disabled: %v", err)
 	}
 
 	// Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
