@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v14\n"
+const launchdPruneVersion = "p1-2-v15\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -121,7 +121,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomed",
 	"com.apple.contextstored",
 	"com.apple.coreduetd",
-	"com.apple.duetexpertd",
 	"com.apple.suggestd",
 	"com.apple.siriknowledged",
 	"com.apple.modelcatalogd",
@@ -218,7 +217,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.bluetoothuserd",
 	"com.apple.wifip2pd",
 	"com.apple.MobileInternetSharing",
-	"com.apple.mobileassetd",
 	"com.apple.analyticsd",
 	"com.apple.privacyaccountingd",
 	"com.apple.batteryintelligenced",
@@ -298,6 +296,12 @@ var launchdDisabledLabels = []string{
 //	com.apple.generativeexperiencesd: Settings asks it for its providers and connects again
 //	without a pause where the service is missing: now and then Settings and launchd kept 1.7
 //	processors busy, also with Settings in the background.
+//	com.apple.duetexpertd: Settings' and the Lock Screen's wallpaper gallery (Add New
+//	Wallpaper) is the poster suggestions it serves: with the daemon gone the gallery waits on
+//	its spinner for good (issue #847).
+//	com.apple.mobileassetd: duetexpertd has it make the data vault of its
+//	DuetExpertCenterAsset first (MAEnsureDataVault), and aborts when that fails: without
+//	mobileassetd duetexpertd ends on a breakpoint each time it starts.
 var launchdReenabledLabels = []string{
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
@@ -315,6 +319,8 @@ var launchdReenabledLabels = []string{
 	"com.apple.linkd",
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
+	"com.apple.duetexpertd",
+	"com.apple.mobileassetd",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
