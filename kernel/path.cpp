@@ -53,12 +53,13 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
-struct SysCacheSlot {
-  std::atomic<uint32_t> seq{0};
-  uint64_t hash{0};
+struct alignas(64) SysCacheSlot {
+  std::atomic_flag busy{};
+  bool valid{false};
+  uint8_t kind{0};  // 1 = dir, 2 = symlink
   uint16_t klen{0};
   uint16_t tlen{0};
-  uint8_t kind{0};  // 1 = dir, 2 = symlink
+  uint64_t hash{0};
   char key[256];
   char target[256];
 };
@@ -93,32 +94,30 @@ bool is_cacheable_system_prefix(const char* guest, size_t len) {
 
 bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
                       char* target_out, size_t* tlen_out) {
-  const SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
-  uint32_t s1 = slot.seq.load(std::memory_order_acquire);
-  if ((s1 & 1) || s1 == 0) return false;
-  if (slot.hash != h || slot.klen != klen || memcmp(slot.key, key, klen) != 0) return false;
-  uint8_t kind = slot.kind;
-  uint16_t tlen = slot.tlen;
-  if (kind == 2) {
-    if (tlen >= 256) return false;
-    memcpy(target_out, slot.target, tlen + 1);
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+  bool hit = false;
+  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
+    if (slot.kind == 1) {
+      *kind_out = 1;
+      hit = true;
+    } else if (slot.kind == 2 && slot.tlen < 256) {
+      *kind_out = 2;
+      if (tlen_out) *tlen_out = slot.tlen;
+      memcpy(target_out, slot.target, slot.tlen + 1);
+      hit = true;
+    }
   }
-  std::atomic_thread_fence(std::memory_order_acquire);
-  if (slot.seq.load(std::memory_order_relaxed) != s1) return false;
-  *kind_out = kind;
-  if (tlen_out) *tlen_out = tlen;
-  return true;
+  slot.busy.clear(std::memory_order_release);
+  return hit;
 }
 
 void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
                       const char* target, size_t tlen) {
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
-  uint32_t s = slot.seq.load(std::memory_order_relaxed);
-  if (s & 1) return;
-  if (!slot.seq.compare_exchange_strong(s, s + 1, std::memory_order_acquire,
-                                        std::memory_order_relaxed))
-    return;
+  if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+  slot.valid = false;
   slot.hash = h;
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
@@ -129,7 +128,8 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   } else {
     slot.tlen = 0;
   }
-  slot.seq.store(s + 2, std::memory_order_release);
+  slot.valid = true;
+  slot.busy.clear(std::memory_order_release);
 }
 
 }  // namespace
@@ -143,6 +143,7 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
+  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
 }
 
 const char* root() { return g_root; }
@@ -213,7 +214,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
     if (last && !follow_last) break;
-    const bool cacheable = !nofollow && is_cacheable_system_prefix(out, olen);
+    const bool cacheable = !nofollow && darwin::is_macos_sealed_guest_path(out) &&
+                           is_cacheable_system_prefix(out, olen);
     uint64_t ch = 0;
     ssize_t ln = 0;
     if (cacheable) {
