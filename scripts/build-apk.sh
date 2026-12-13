@@ -144,6 +144,13 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; 
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/guest-dns/idroid-dns-mac ]; then
+  mkdir -p "$O/assets/daemons-mac"
+  cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
+  (cd "$O" && zip -q -r base.apk assets/daemons-mac)
+else
+  echo "build-apk.sh: no build/guest-dns/idroid-dns-mac"
+fi
 if [ -d build/guest-installer/clip ]; then
   mkdir -p "$O/assets/clip"
   cp -R build/guest-installer/clip/Payload "$O/assets/clip/"

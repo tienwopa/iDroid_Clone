@@ -32,6 +32,7 @@ final class GuestFiles {
     static void install(Context c, File root) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
+            copy(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
             daemonJobs(c, root);
             timeZone(root);
             registry(c, root);

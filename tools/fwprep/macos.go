@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -815,6 +817,115 @@ func refreshMacLaunchd(root string) error {
 		return nil
 	}
 	return applyMacLaunchdPruning(root)
+}
+
+// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
+// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
+// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
+// mDNSResponder's service cleanly.
+func ensureMacDNSJob(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	const service = "com.apple.dnssd.service"
+	dnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")
+	mdnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist")
+
+	_, binErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if binErr != nil && !os.IsNotExist(binErr) {
+		return binErr
+	}
+	_, plistErr := os.Stat(dnsPlistPath)
+	if plistErr != nil && !os.IsNotExist(plistErr) {
+		return plistErr
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
+	// does not reference dev.idroid.dns, leave launchd.plist untouched.
+	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds == nil {
+		return nil
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	if services == nil {
+		return nil
+	}
+
+	changed := false
+	installed := false
+	if binErr == nil {
+		installed = true
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "root",
+			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+		}
+		if services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job) || plistErr != nil {
+			delete(services, service)
+			lds[dnsJobKey] = job
+			changed = true
+		}
+	} else {
+		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
+			delete(lds, dnsJobKey)
+			services[service] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
+	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+		if b, err := plist.Marshal(mdns, plist.XMLFormat); err == nil {
+			if err := writeFileAtomic(mdnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(mdnsPlistPath, 0o444)
+		}
+		if installed {
+			b, err := plist.Marshal(lds[dnsJobKey], plist.XMLFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomic(dnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(dnsPlistPath, 0o444)
+		} else {
+			if err := os.Remove(dnsPlistPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
