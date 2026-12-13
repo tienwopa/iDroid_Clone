@@ -1442,6 +1442,15 @@ class Host {
     free_[offset] = bytes;
   }
 
+  // The entry stays marked making or releasing while its pages are reclaimed. A present of
+  // another surface can proceed. Keep the offset unavailable to allocators until the caller
+  // owns the surface table again and can remove the entry.
+  void reclaim_surface_block(uint64_t offset, std::unique_lock<std::mutex>& surface) {
+    std::lock_guard<std::mutex> blocks(blocks_lock_);
+    give_block(offset, kSurfaceTaken);
+    surface.lock();
+  }
+
   // Whether [offset, offset + length) lies in one of the client's blocks (lock_ held).
   static bool in_blocks(const Client& c, uint64_t offset, uint64_t length) {
     auto it = c.blocks.upper_bound(offset);
@@ -2852,11 +2861,9 @@ class Host {
     if (r != kIOReturnSuccess || status != RGFX_STATUS_OK) {
       if (r == kIOReturnSuccess) {
         // Refused: the device holds nothing of it, and the process copies the surface.
-        std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
-        std::lock(hold, blocks);
+        reclaim_surface_block(offset, hold);
         if (++surfaces_refused_ <= 8)
           say("surface %u: the device refused its pages (status %u): it is copied", surface, status);
-        give_block(offset, kSurfaceTaken);
       } else {
         hold.lock();
       }
@@ -2923,9 +2930,7 @@ class Host {
       return false;
     });
     if (status_of(reply) == RGFX_STATUS_OK) {
-      std::unique_lock<std::mutex> blocks(blocks_lock_, std::defer_lock);
-      std::lock(hold, blocks);
-      give_block(offset, kSurfaceTaken);
+      reclaim_surface_block(offset, hold);
     } else {
       hold.lock();
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
