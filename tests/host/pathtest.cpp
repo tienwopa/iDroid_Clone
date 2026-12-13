@@ -53,12 +53,16 @@ static void expect(const char* path, int want, const char* host_want = nullptr, 
   }
 }
 
-// Linux CI normally permits link(2). Exercise the same fallback as a denied Android link.
-static bool cache_links() {
-  std::string cache = std::string(path::root()) + "/NetworkCache";
+// Linux CI normally permits link(2). Exercise the same fallback as a denied Android link
+// for both iOS (NetworkCache) and macOS Safari (WebKitCache/Version 17/Records/...).
+static bool cache_links(const char* base_guest, bool nested_records) {
+  std::string cache = std::string(path::root()) + base_guest;
   std::string blobs = cache + "/Blobs", records = cache + "/Records";
-  std::string hash = blobs + "/hash", record = records + "/key-blob", other = records + "/other-blob";
+  std::string rec_dir = nested_records ? records + "/part/Resource" : records;
+  std::string hash = blobs + "/hash";
+  std::string record = rec_dir + "/key-blob", other = rec_dir + "/other-blob";
   if (mkdir(cache.c_str(), 0700) || mkdir(blobs.c_str(), 0700) || mkdir(records.c_str(), 0700)) return false;
+  if (nested_records && (mkdir((records + "/part").c_str(), 0700) || mkdir(rec_dir.c_str(), 0700))) return false;
   FILE* f = fopen(hash.c_str(), "w");
   if (!f) return false;
   fputs("body", f);
@@ -71,15 +75,20 @@ static bool cache_links() {
     darwin::apply_guest_mode(st, body, -1);
     return st.st_nlink == links && st.st_size == 4;
   };
-  const char* source = "/NetworkCache/Blobs/hash";
-  bool ok = path::link_fallback(hash.c_str(), record.c_str(), EACCES) == 0 && check(source, 2);
-  if (ok) ok = path::link_fallback(body, other.c_str(), EPERM) == 0 && check(source, 3);
-  if (ok) ok = check("/NetworkCache/Records/key-blob", 3);
-  if (path::unlink_file(record.c_str()) || !check(source, 2)) ok = false;
-  if (path::unlink_file(other.c_str()) || !check(source, 1)) ok = false;
+  std::string source = std::string(base_guest) + "/Blobs/hash";
+  std::string rec_guest = std::string(base_guest) + (nested_records ? "/Records/part/Resource/key-blob" : "/Records/key-blob");
+  bool ok = path::link_fallback(hash.c_str(), record.c_str(), EACCES) == 0 && check(source.c_str(), 2);
+  if (ok) ok = path::link_fallback(body, other.c_str(), EPERM) == 0 && check(source.c_str(), 3);
+  if (ok) ok = check(rec_guest.c_str(), 3);
+  if (path::unlink_file(record.c_str()) || !check(source.c_str(), 2)) ok = false;
+  if (path::unlink_file(other.c_str()) || !check(source.c_str(), 1)) ok = false;
   if (path::unlink_file(hash.c_str()) || access(body, F_OK) == 0 || errno != ENOENT) ok = false;
   rmdir((blobs + "/.idroid").c_str());
   rmdir(blobs.c_str());
+  if (nested_records) {
+    rmdir(rec_dir.c_str());
+    rmdir((records + "/part").c_str());
+  }
   rmdir(records.c_str());
   rmdir(cache.c_str());
   return ok;
@@ -101,10 +110,29 @@ int main() {
   at("/other", p); mkdir(p, 0755);
   at("/link", p); symlink("dir", p);
   path::set_root(root);
-  if (!cache_links()) {
+  if (!cache_links("/NetworkCache", false)) {
     fprintf(stderr, "FAIL NetworkCache blob links\n");
     ++failures;
   }
+  at("/WebKitCache", p); mkdir(p, 0700);
+  if (!cache_links("/WebKitCache/Version 17", true)) {
+    fprintf(stderr, "FAIL WebKitCache blob links\n");
+    ++failures;
+  }
+  // Unrelated directories and cross-cache targets must keep the original link(2) error.
+  std::string unrelated_src = std::string(root) + "/dir/file";
+  std::string unrelated_dst = std::string(root) + "/other/key-blob";
+  if (path::link_fallback(unrelated_src.c_str(), unrelated_dst.c_str(), EACCES) != EACCES) {
+    fprintf(stderr, "FAIL unrelated link_fallback should return EACCES\n");
+    ++failures;
+  }
+  std::string cross_src = std::string(root) + "/NetworkCache/Blobs/hash";
+  std::string cross_dst = std::string(root) + "/WebKitCache/Records/key-blob";
+  if (path::link_fallback(cross_src.c_str(), cross_dst.c_str(), EACCES) != EACCES) {
+    fprintf(stderr, "FAIL cross-cache link_fallback should return EACCES\n");
+    ++failures;
+  }
+  at("/WebKitCache", p); rmdir(p);
 
   // A path through directories: "." and ".." take back what they follow.
   at("/dir/file", want);

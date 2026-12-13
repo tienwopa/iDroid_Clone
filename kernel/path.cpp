@@ -160,8 +160,13 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 
 namespace {
 
+const char* webkit_cache_dir(const char* guest) {
+  if (const char* c = strstr(guest, "/NetworkCache/")) return c;
+  return strstr(guest, "/WebKitCache/");
+}
+
 bool network_cache_link(const char* src, const char* dst) {
-  const char* cache = strstr(src, "/NetworkCache/");
+  const char* cache = webkit_cache_dir(src + g_root_len);
   const char* blobs = cache ? strstr(cache, "/Blobs/") : nullptr;
   if (!blobs || strncmp(src, dst, blobs - src)) return false;
   std::string_view record(dst + (blobs - src));
@@ -207,7 +212,8 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || !network_cache_link(src, dst)) return error;
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+    return error;
   struct stat st;
   if (!lstat(dst, &st)) return EEXIST;
   int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
@@ -218,8 +224,9 @@ int link_fallback(const char* src, const char* dst, int error) {
 }
 
 int unlink_file(const char* name) {
-  if (!strstr(name, "/NetworkCache/") || strncmp(name, g_root, g_root_len) ||
-      (!strstr(name, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
+  if (strncmp(name, g_root, g_root_len) || name[g_root_len] != '/' ||
+      !webkit_cache_dir(name + g_root_len) ||
+      (!strstr(name + g_root_len, "/Blobs/") && !std::string_view(name).ends_with("-blob")))
     return unlink(name);
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);

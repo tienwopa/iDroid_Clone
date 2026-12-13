@@ -32,7 +32,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
             const char* base_guest = nullptr);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
-// a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.
+// a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS).
+// unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);
 int unlink_file(const char* name);
 
