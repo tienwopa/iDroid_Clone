@@ -11,10 +11,13 @@
 #include "iosurface.h"
 #include "torch.h"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
-#include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -299,6 +302,117 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+void pin_to_p_cores() {
+  setpriority(PRIO_PROCESS, 0, -4);
+  struct Pol {
+    cpu_set_t mask;
+    uint64_t max_khz = 0;
+    uint64_t capacity = 0;
+    int count = 0;
+  } pols[16];
+  int npol = 0;
+  uint64_t min_khz = 0, max_khz = 0;
+  uint64_t min_cap = 0, max_cap = 0;
+  bool have_all_caps = true;
+  if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq")) {
+    while (dirent* e = readdir(d)) {
+      if (strncmp(e->d_name, "policy", 6) != 0 || npol >= 16) continue;
+      char path[128], buf[128] = {};
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/cpuinfo_max_freq", e->d_name);
+      FILE* f = fopen(path, "r");
+      if (!f) continue;
+      uint64_t khz = 0;
+      if (fgets(buf, sizeof buf, f)) khz = strtoull(buf, nullptr, 10);
+      fclose(f);
+      if (khz == 0) continue;
+      snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s/affected_cpus", e->d_name);
+      f = fopen(path, "r");
+      if (!f) continue;
+      if (!fgets(buf, sizeof buf, f)) {
+        fclose(f);
+        continue;
+      }
+      fclose(f);
+      CPU_ZERO(&pols[npol].mask);
+      pols[npol].max_khz = khz;
+      pols[npol].capacity = 0;
+      pols[npol].count = 0;
+      long first_cpu = -1;
+      const char* p = buf;
+      while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        long a = strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        long b = (*p == '-') ? strtol(p + 1, &end, 10) : a;
+        if (*p == '-' && end > p + 1) p = end;
+        for (long c = a; c <= b && c >= 0 && c < CPU_SETSIZE; ++c) {
+          if (first_cpu < 0) first_cpu = c;
+          if (!CPU_ISSET(static_cast<int>(c), &pols[npol].mask)) {
+            CPU_SET(static_cast<int>(c), &pols[npol].mask);
+            ++pols[npol].count;
+          }
+        }
+      }
+      if (pols[npol].count > 0) {
+        uint64_t cap = 0;
+        if (first_cpu >= 0) {
+          snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpu_capacity", first_cpu);
+          if (FILE* cf = fopen(path, "r")) {
+            if (fgets(buf, sizeof buf, cf)) cap = strtoull(buf, nullptr, 10);
+            fclose(cf);
+          }
+        }
+        if (cap > 0) {
+          pols[npol].capacity = cap;
+          if (min_cap == 0 || cap < min_cap) min_cap = cap;
+          if (cap > max_cap) max_cap = cap;
+        } else {
+          have_all_caps = false;
+        }
+        if (min_khz == 0 || khz < min_khz) min_khz = khz;
+        if (khz > max_khz) max_khz = khz;
+        ++npol;
+      }
+    }
+    closedir(d);
+  }
+  if (npol < 2) return;
+  cpu_set_t p_mask;
+  CPU_ZERO(&p_mask);
+  int p_cpus = 0;
+  if (have_all_caps && max_cap > 0) {
+    // Skip affinity restriction on all-big-core SoCs (e.g., Dimensity 9300/9400,
+    // Snapdragon 8 Elite) where even the lowest cluster has >= 45% of max capacity.
+    if (min_cap * 20 >= max_cap * 9) return;
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].capacity * 20 < max_cap * 9) continue;
+      for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+          CPU_SET(c, &p_mask);
+          ++p_cpus;
+        }
+      }
+    }
+  } else {
+    if (max_khz <= min_khz + min_khz / 10 || min_khz >= 2200000) return;
+    for (int i = 0; i < npol; ++i) {
+      if (pols[i].max_khz <= min_khz + min_khz / 20) continue;
+      for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &pols[i].mask) && !CPU_ISSET(c, &p_mask)) {
+          CPU_SET(c, &p_mask);
+          ++p_cpus;
+        }
+      }
+    }
+  }
+  if (p_cpus >= 4) {
+    sched_setaffinity(0, sizeof p_mask, &p_mask);
+  }
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -317,8 +431,12 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* prog = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, prog, 0, 0, 0);
+    log_program(prog);
+    if (strcmp(prog, "backboardd") == 0 || strcmp(prog, "SpringBoard") == 0) {
+      pin_to_p_cores();
+    }
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
