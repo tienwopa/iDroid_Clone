@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: m4ce-w1ndu <16584672+m4ce-w1ndu@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:48:12 +0100
+Subject: [PATCH] On PowerVR, Shared storage takes a host-coherent uncached
+ type
+
+Shared storage takes the first host-visible, host-coherent memory type where
+none is both host-cached and host-coherent, in place of the first host-cached
+one, on a device of Imagination's proprietary driver (floor::powervr_switch;
+M2V_SHARED_COHERENT overrides it either way). The runtime then flushes and
+invalidates nothing of it.
+
+On the Pixel 10 Pro (PowerVR D-Series), Shared storage otherwise takes the
+cached, non-coherent type, and the driver makes a cache maintenance ioctl
+(PVRSRVCacheOpExec) for each range at each submission, retirement and shared
+event value seen: a visible share of the GPU host's decode thread in
+simpleperf profiles. With the coherent type those calls are gone from the
+profile and rendering is unchanged; Home Screen drags hold 106-119 fps. The
+host's reads of the memory are uncached.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: m4ce-w1ndu <16584672+m4ce-w1ndu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/floor.rs | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 15a93cc83445b44bd8ca334c575d5b0b00d7b0a6..591ebdc851bf40ff4af9d65bc4ede129c7af4126 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1921,8 +1921,19 @@ pub(crate) fn powervr_switch(name: &str) -> bool {
+     }
+ }
+ 
++/// Whether Shared storage takes a host-coherent type where no type is both host-cached and
++/// host-coherent: the first host-visible, host-coherent one, uncached, in place of the first
++/// host-cached one (`M2V_SHARED_COHERENT`, [`powervr_switch`]). The runtime then flushes and
++/// invalidates nothing (`crate::coherence`), where PowerVR's driver spends a cache maintenance
++/// call of its own on each range, at each submission, retirement and shared event's value seen;
++/// the host's reads of such memory are uncached.
++pub(crate) fn shared_coherent() -> bool {
++    powervr_switch("M2V_SHARED_COHERENT")
++}
++
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+-/// Shared storage's the first of them that is host-coherent too where one is, or a
++/// Shared storage's the first of them that is host-coherent too where one is (with
++/// [`shared_coherent`], the first host-visible, host-coherent one, cached or not), or a
+ /// [`Missing::MemoryType`] for each that has none.
+ pub(crate) fn choose(
+     memory: &vk::PhysicalDeviceMemoryProperties,
+@@ -1936,7 +1947,15 @@ pub(crate) fn choose(
+     };
+     match (
+         first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT).or(first(SHARED_MEMORY)),
++        match shared_coherent() {
++            true => first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT)
++                .or(first(
++                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
++                ))
++                .or(first(SHARED_MEMORY)),
++            false => first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT)
++                .or(first(SHARED_MEMORY)),
++        },
+         first(RING_MEMORY),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {

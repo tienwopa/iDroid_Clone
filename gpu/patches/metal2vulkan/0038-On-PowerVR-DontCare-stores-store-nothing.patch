@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: m4ce-w1ndu <16584672+m4ce-w1ndu@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:48:12 +0100
+Subject: [PATCH] On PowerVR, DontCare stores store nothing
+
+Metal's DontCare store action maps to Vulkan's DONT_CARE in place of STORE on
+a device of Imagination's proprietary driver (VK_DRIVER_ID_IMAGINATION_PROPRIETARY).
+M2V_DONT_CARE_STORES in the host's environment overrides it either way (0 off,
+anything else on). The driver is noted as a device is made (floor::note_driver),
+and the switches measured on it read their default from that
+(floor::powervr_switch).
+
+On a tiled GPU, STORE writes each attachment back to memory at the pass's end,
+even a memoryless scratch attachment whose contents Metal discards.
+backboardd's main pass on the Pixel 10 Pro (PowerVR D-Series DXT-48-1536)
+carries an RGBA16F and an R32F memoryless attachment at 1170x2532 and runs
+about five times a frame: storing them took 2.3 ms a pass (per-pass GPU
+timestamps). With them stored no more, the App Library's page drags went from
+37-40 to 56-59 fps, rendering unchanged.
+
+It is not exact, so other drivers keep STORE: an encoder that interrupts its
+rendering inside the pass (a memory barrier, a shadow copy, an indirect command
+buffer's counts, the visibility results) loads what the first part stored,
+undefined for such an attachment, where Metal keeps it for the encoder's later
+draws. The first such interrupt is said on standard error. None was seen in the
+workloads measured.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: m4ce-w1ndu <16584672+m4ce-w1ndu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 10 +++++++++
+ crates/metal2vulkan-runtime/src/floor.rs      | 22 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/pass.rs       | 19 +++++++++++++++-
+ .../src/render_encoder.rs                     | 11 ++++++++++
+ 4 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 283413eea289e8967ae24e2a23bdd94c8109bde6..4ffbd1f226469672fbdbda62c2461df4276ca461 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -836,6 +836,16 @@ impl Device {
+         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+         let granularity = properties.properties.limits.buffer_image_granularity;
+         let atom = properties.properties.limits.non_coherent_atom_size;
++        // Before the memory types are chosen (`objects`): PowerVR's switches.
++        let mut driver = vk::PhysicalDeviceDriverProperties::default();
++        // SAFETY: as above; Vulkan 1.2 and later define the structure.
++        unsafe {
++            vk_instance.get_physical_device_properties2(
++                raw,
++                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver),
++            )
++        };
++        floor::note_driver(driver.driver_id);
+         let render_passes = crate::render_pass::RenderPasses::new();
+         let counters = Counters::new();
+         let caches = Caches::new(
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..15a93cc83445b44bd8ca334c575d5b0b00d7b0a6 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1899,6 +1899,28 @@ pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
+     answer.memory_requirements.memory_type_bits
+ }
+ 
++/// Whether a device of Imagination's proprietary driver (PowerVR) was made in this process: the
++/// default of the switches measured on it ([`powervr_switch`]).
++static POWERVR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Notes the driver of a device about to be made: Imagination's proprietary one turns on the
++/// switches measured on it ([`powervr_switch`]), for the rest of the process.
++pub(crate) fn note_driver(driver: vk::DriverId) {
++    if driver == vk::DriverId::IMAGINATION_PROPRIETARY {
++        POWERVR.store(true, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// A switch the host's environment sets (`name`, `0` for off and any other value for on), on by
++/// default where a device of Imagination's proprietary driver was made ([`note_driver`]), where it
++/// was measured, and off elsewhere.
++pub(crate) fn powervr_switch(name: &str) -> bool {
++    match std::env::var_os(name) {
++        Some(value) => value != "0",
++        None => POWERVR.load(std::sync::atomic::Ordering::Relaxed),
++    }
++}
++
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+ /// Shared storage's the first of them that is host-coherent too where one is, or a
+ /// [`Missing::MemoryType`] for each that has none.
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index bad60d2729b171c5399e99f4d9e5ec8c77be5770..80a742b5a0f5b80da7c7569a85093274d78b104b 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1483,7 +1483,7 @@ pub(crate) fn mixes_linear(
+ /// The Vulkan load and store operations of Metal's `load` and `store` actions: the load one to
+ /// one, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
+ /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
+-/// ([`Target::info`]).
++/// ([`Target::info`]); `DONT_CARE` for `DontCare` where [`dont_care_stores`] holds.
+ ///
+ /// Err: [`Gap::RenderPass`] of [`RenderPassKind::StoreAction`].
+ pub(crate) fn ops(
+@@ -1497,6 +1497,7 @@ pub(crate) fn ops(
+     };
+     let gap = |kind| Err(Error::Unsupported(Gap::RenderPass { kind }));
+     let store = match store {
++        StoreAction::DontCare if dont_care_stores() => vk::AttachmentStoreOp::DONT_CARE,
+         StoreAction::DontCare
+         | StoreAction::Store
+         | StoreAction::Unknown
+@@ -1507,6 +1508,22 @@ pub(crate) fn ops(
+     Ok((load, store))
+ }
+ 
++/// Whether Metal's `DontCare` store is Vulkan's `DONT_CARE` rather than `STORE`
++/// (`M2V_DONT_CARE_STORES`, [`crate::floor::powervr_switch`]: on by default on PowerVR, where it
++/// was measured): a tiled GPU then writes nothing back of an attachment whose contents Metal
++/// discards after the pass, such as a memoryless one, where `STORE` writes all of it to memory at
++/// each pass. Not exact, so off elsewhere: an encoder that
++/// ends and begins its rendering again inside the pass (`RenderCommandEncoder::interrupt`, for a
++/// memory barrier, a copy into an attachment's shadow, an alias's copies, an indirect command
++/// buffer's counts or the visibility results) loads what the first part stored, which for such an
++/// attachment is undefined, where Metal keeps its contents for the encoder's later draws. Such an
++/// interrupt is said once on standard error.
++pub(crate) fn dont_care_stores() -> bool {
++    // Read once a device was made (`crate::floor::note_driver`), as passes come after one.
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| crate::floor::powervr_switch("M2V_DONT_CARE_STORES"))
++}
++
+ /// Whether store action `store` resolves: `MultisampleResolve` or `StoreAndMultisampleResolve`.
+ fn resolves(store: StoreAction) -> bool {
+     matches!(
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e7ec603d1aa9b71027da2f5350fdd9d0b69d29af..227d782e0700c214560d101a053bcdca88d05ae3 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5468,6 +5468,17 @@ impl RenderCommandEncoder {
+         // into while the encoder holds it.
+         unsafe { self.pass.end(&core.device, self.command) };
+         building.count(Metric::RenderingInterrupts);
++        if crate::pass::dont_care_stores()
++            && (self.pass.targets()).any(|t| t.store == vk::AttachmentStoreOp::DONT_CARE)
++        {
++            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                eprintln!(
++                    "metal2vulkan: a pass whose DontCare attachments store nothing \
++                     (M2V_DONT_CARE_STORES) was interrupted: they load undefined contents"
++                );
++            }
++        }
+         let recorded = record(building, core);
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+         // texture until it retires; each attachment stays in the layout the pass renders it in,
