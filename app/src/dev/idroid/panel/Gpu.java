@@ -385,37 +385,29 @@ final class Gpu {
     }
 
     /**
-     * The rate the active macOS or default display may refresh at: the highest mode at its
-     * current resolution at or under the peak the system allows (`saver`: capped at 60 Hz,
-     * which battery saver holds the panel to while it is on). 0 with no display.
-     * For macOS with a connected presentation display, uses that external display directly;
-     * otherwise uses DEFAULT_DISPLAY and reads `peak_refresh_rate` for this app's user.
+     * The rate the active macOS or default display may refresh at: for macOS with a
+     * connected presentation display, uses that external display's active mode rate
+     * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
+     * mode at its current resolution at or under the peak the system allows (`saver`:
+     * capped at 60 Hz). 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
-        DisplayManager dm = c.getSystemService(DisplayManager.class);
-        if (dm == null) return 0;
-        boolean external = false;
-        Display d = null;
-        if (Device.current(c) == Device.MAC) {
-            for (Display p : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
-                if (p != null && p.getDisplayId() != Display.DEFAULT_DISPLAY
-                        && p.getState() != Display.STATE_OFF) {
-                    d = p;
-                    external = true;
-                    break;
-                }
-            }
+        Display d = Device.current(c) == Device.MAC ? Device.macDisplay(c) : null;
+        boolean external = d != null;
+        if (d == null) {
+            DisplayManager dm = c.getSystemService(DisplayManager.class);
+            d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
         }
-        if (d == null) d = dm.getDisplay(Display.DEFAULT_DISPLAY);
         if (d == null) return 0;
-        float peak = external ? 0 : Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
-        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         Display.Mode now = d.getMode();
         if (now == null) return 0;
         float active = now.getRefreshRate();
+        if (external) return saver ? Math.min(active, 60f) : active;
+        float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         float allowed = 0;
-        // No known cap (no setting or external display): keep the fastest mode at this
-        // resolution. With a cap but no mode fitting under it, clamp to the cap.
+        // No known cap (no setting): keep the fastest mode at this resolution, as
+        // before. With a cap but no mode fitting under it, clamp to the cap.
         for (Display.Mode m : d.getSupportedModes())
             if (m.getPhysicalWidth() == now.getPhysicalWidth()
                     && m.getPhysicalHeight() == now.getPhysicalHeight()

@@ -135,11 +135,25 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /** First active non-default presentation display for macOS, or null if none. */
+    static android.view.Display macDisplay(Context c) {
+        android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
+        if (dman == null) return null;
+        for (android.view.Display d : dman.getDisplays(android.hardware.display.DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            if (d != null && d.getDisplayId() != android.view.Display.DEFAULT_DISPLAY
+                    && d.getState() != android.view.Display.STATE_OFF) {
+                return d;
+            }
+        }
+        return null;
+    }
+
     /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
         android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
         android.hardware.display.DisplayManager dman = c.getSystemService(android.hardware.display.DisplayManager.class);
-        android.view.Display disp = dman != null ? dman.getDisplay(android.view.Display.DEFAULT_DISPLAY) : null;
+        android.view.Display disp = macDisplay(c);
+        if (disp == null && dman != null) disp = dman.getDisplay(android.view.Display.DEFAULT_DISPLAY);
         int rawW, rawH;
         if (disp != null) {
             disp.getRealMetrics(dm);
