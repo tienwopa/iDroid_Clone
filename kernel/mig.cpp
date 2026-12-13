@@ -670,7 +670,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
             unsigned long long a = 0, b2 = 0, o = 0;
             char perm[8] = {};
             if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
+            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::guest_hi()) continue;
             if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
             lo = a < vm::kGuestLo ? vm::kGuestLo : a;
             hi = b2;
