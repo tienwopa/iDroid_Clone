@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private PanelView panel;
     private GuestQuickActions quickActions;
     private HomeReady homeReady;
+    private Location location;      // the phone's location, for iOS's (guest/location)
     private boolean watch;
     private boolean mac;
     private MacControls macControls;
@@ -95,6 +96,7 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         if (device.ios()) homeReady = new HomeReady(this, panel);
+        if (device.ios()) location = new Location(this);  // idroid-locationd is built for iOS
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) setContentView(withMacControls(panel));
         else if (device == Device.PAD) setContentView(panel.withZoomButton());
@@ -470,7 +472,23 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (location != null) {
+            if (Location.permitted(this)) location.start(this);
+            else {
+                location.stop();  // says "no fix" to iOS
+                android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+                // Asked once, ever: a refusal is not asked again (Settings grants it later).
+                if (!prefs.getBoolean(LOCATION_ASKED, false)) {
+                    prefs.edit().putBoolean(LOCATION_ASKED, true).apply();
+                    requestPermissions(new String[] {android.Manifest.permission.ACCESS_FINE_LOCATION,
+                            android.Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_REQUEST);
+                }
+            }
+        }
     }
+
+    private static final int LOCATION_REQUEST = 73;
+    private static final String LOCATION_ASKED = "location-asked";
 
     /**
      * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
@@ -537,6 +555,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == LOCATION_REQUEST && location != null && Location.permitted(this)) location.start(this);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
@@ -566,6 +585,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (location != null) location.stop();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);

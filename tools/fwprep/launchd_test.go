@@ -116,6 +116,53 @@ func TestDNSJob(t *testing.T) {
 	}
 }
 
+// The location bridge has its job where the app put the bridge into the root, and loses it
+// where the bridge is gone; locationd keeps its on-demand job either way.
+func TestLocationJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-locationd")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const locationdKey = "/System/Library/LaunchDaemons/com.apple.locationd.plist"
+	locationd := map[string]any{"Label": "com.apple.locationd", "MachServices": map[string]any{"com.apple.locationd.registration": true}}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{locationdKey: locationd}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, installed := range []bool{true, true, false} {
+		if !installed {
+			if err := os.Remove(daemon); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ensureOwnJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		jobs := doc["LaunchDaemons"].(map[string]any)
+		job, ok := jobs[locationJobKey]
+		if ok != installed || (installed && !reflect.DeepEqual(job, locationJob())) {
+			t.Fatalf("installed=%t: location job %#v", installed, job)
+		}
+		if !reflect.DeepEqual(jobs[locationdKey], locationd) {
+			t.Fatalf("installed=%t: locationd's job changed: %#v", installed, jobs[locationdKey])
+		}
+	}
+}
+
 // `fwprep job` restores previously pruned jobs and extensions without a firmware install.
 // v7 predates eager chronod, v10 still disabled photoanalysisd, v11 siriactionsd and linkd,
 // v12 intelligentroutingd and generativeexperiencesd, and v13 kept the iPad's fairplayd.A2.

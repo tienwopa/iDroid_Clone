@@ -543,6 +543,20 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
+const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+
+// locationJob is the location bridge (guest/location): it hands the phone's fixes to
+// locationd, which runs on demand (launchdReenabledLabels).
+func locationJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.location",
+		"ProgramArguments": []any{"/usr/libexec/idroid-locationd"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -592,8 +606,8 @@ func ensureOwnJobs(root string) error {
 }
 
 // ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
+// stand-in where its binary is (and mDNSResponder then gives up its service), the location
+// bridge where its binary is. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
 	want := installerJob()
 	changed := !reflect.DeepEqual(lds[installerJobKey], want)
@@ -620,6 +634,14 @@ func ownJobs(root string, lds map[string]any) bool {
 	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
 		delete(lds, dnsJobKey)
 		services[service] = true
+		changed = true
+	}
+	if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-locationd")); err == nil {
+		want := locationJob()
+		changed = changed || !reflect.DeepEqual(lds[locationJobKey], want)
+		lds[locationJobKey] = want
+	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+		delete(lds, locationJobKey)
 		changed = true
 	}
 	return changed

@@ -34,6 +34,7 @@ scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
+scripts/build-location.sh   # the phone's location      -> build/guest-location
 scripts/build-installer.sh  # the IPA installer         -> build/guest-installer
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
@@ -51,6 +52,7 @@ scripts/build-gpu.sh        # builds library, Metal bundle, and gpu-host -> buil
 scripts/build.sh
 scripts/build-audio.sh
 scripts/build-dns.sh
+scripts/build-location.sh
 scripts/build-installer.sh
 scripts/build-apk.sh
 ```
