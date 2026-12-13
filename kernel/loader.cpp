@@ -706,13 +706,81 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+struct ParsedAllImageInfo {
+  bool found = false;
+  uint32_t seg_cmd_index = 0;
+  uint64_t unslid_addr = 0;
+  uint64_t size = 0;
+};
+
+// Validates the entire Mach-O 64-bit load-command buffer up front (before any allocation or
+// mapping), checking exact command-table exhaustion, alignment, segment/section containment,
+// file bounds, and arithmetic overflow. When `filetype == 7` (MH_DYLINKER), also computes
+// the total unslid span and locates __DATA/__DATA_DIRTY,__all_image_info.
+static bool validate_macho_cmds(const uint8_t* cmds, uint32_t ncmds, uint32_t sizeofcmds,
+                                uint32_t filetype, uint64_t file_size, uint64_t host_page,
+                                uint64_t* total_out, ParsedAllImageInfo* ai_out) {
+  *total_out = 0;
+  *ai_out = ParsedAllImageInfo{};
+  uint32_t off = 0;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    uint32_t cmd, cmdsize = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!cmdsize || (cmdsize & 7u)) return false;
+    if (cmd == 0x5 /* LC_UNIXTHREAD */) {
+      if (cmdsize < 16) return false;
+      if (rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */ && cmdsize < 16 + 34 * 8)
+        return false;
+    } else if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+      if (cmdsize < 72) return false;
+      const uint8_t* seg = cmds + off;
+      uint32_t nsects = rd<uint32_t>(seg + 64);
+      if (nsects > (cmdsize - 72) / 80 || 72u + nsects * 80u != cmdsize) return false;
+      uint64_t seg_vmaddr = rd<uint64_t>(seg + 24);
+      uint64_t seg_vmsize = rd<uint64_t>(seg + 32);
+      uint64_t fileoff = rd<uint64_t>(seg + 40);
+      uint64_t filesize = rd<uint64_t>(seg + 48);
+      if (seg_vmsize > UINT64_MAX - seg_vmaddr) return false;
+      if (filesize > UINT64_MAX - fileoff) return false;
+      if (filesize > seg_vmsize) return false;
+      if (filesize > 0 && fileoff + filesize > file_size) return false;
+      if (filesize > UINT64_MAX - (host_page - 1)) return false;
+      if (filetype == 7) {
+        uint64_t end = seg_vmaddr + seg_vmsize;
+        if (end > *total_out) *total_out = end;
+        const char* segname = reinterpret_cast<const char*>(seg + 8);
+        if (!ai_out->found &&
+            (strncmp(segname, "__DATA", 16) == 0 || strncmp(segname, "__DATA_DIRTY", 16) == 0)) {
+          for (uint32_t s = 0; s < nsects; ++s) {
+            const uint8_t* sect = seg + 72 + static_cast<size_t>(s) * 80;
+            if (strncmp(reinterpret_cast<const char*>(sect), "__all_image_info", 16) != 0) continue;
+            if (memcmp(sect + 16, seg + 8, 16) != 0) return false;
+            uint64_t saddr = rd<uint64_t>(sect + 32);
+            uint64_t ssize = rd<uint64_t>(sect + 40);
+            if (ssize == 0 || saddr < seg_vmaddr || ssize > seg_vmsize ||
+                saddr - seg_vmaddr > seg_vmsize - ssize) {
+              return false;
+            }
+            ai_out->found = true;
+            ai_out->seg_cmd_index = i;
+            ai_out->unslid_addr = saddr;
+            ai_out->size = ssize;
+            break;
+          }
+        }
+      }
+    }
+    off += cmdsize;
+  }
+  return off == sizeofcmds;
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
-  fstat(fd, &st);
+  if (fstat(fd, &st) != 0) { close(fd); return 8; }
   uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t fat[8];
   if (pread(fd, fat, 8, 0) == 8) {
@@ -760,7 +828,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   // The header states the command table's size; it has to be in the slice, and the
   // commands inside it (XNU checks both before it reads any command).
   uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
-  if (!macho::commands_in_file(sizeofcmds, limit)) {
+  if (sizeofcmds > (1u << 20) || !macho::commands_in_file(sizeofcmds, limit)) {
     close(fd);
     return 8;  // ENOEXEC
   }
@@ -768,28 +836,27 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   uint8_t* cmds = command_bytes.data();
   if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
-  uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
+  uint64_t total = 0;
+  ParsedAllImageInfo ai{};
+  if (!validate_macho_cmds(cmds, ncmds, sizeofcmds, filetype, limit,
+                           static_cast<uint64_t>(host_page), &total, &ai)) {
+    close(fd);
+    return 8;
+  }
+  uint64_t mh = 0, entry = 0;
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   uint64_t slide = 0, dyld_tramp = 0;
   if (filetype == 7) {
-    uint64_t total = 0;
-    for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
-      if (!size) { close(fd); return 8; }
-      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
-        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
-        uint64_t end = rd<uint64_t>(cmds + off + 24) + rd<uint64_t>(cmds + off + 32);
-        if (end > total) total = end;
-      }
-      off += size;
-    }
+    if (total > UINT64_MAX - vm::kPage) { close(fd); return 8; }
     uint64_t aligned_total = vm::round_up(total);
+    if (aligned_total > UINT64_MAX - vm::kPage) { close(fd); return 8; }
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
+  bool ai_seg_mapped = false;
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
@@ -798,14 +865,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
         rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
-      entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
+      uint64_t raw_pc = rd<uint64_t>(cmds + off + 16 + 32 * 8);
+      if (raw_pc > UINT64_MAX - slide) { close(fd); return 8; }
+      entry = raw_pc + slide;  // pc after x0..x28, fp, lr, sp
     }
     if (cmd == 0x19 /* LC_SEGMENT_64 */) {
       if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
       const uint8_t* c = cmds + off;
       char name[17] = {};
       memcpy(name, c + 8, 16);
-      uint64_t vmaddr = rd<uint64_t>(c + 24) + slide, vmsize = rd<uint64_t>(c + 32);
+      uint64_t raw_vmaddr = rd<uint64_t>(c + 24), vmsize = rd<uint64_t>(c + 32);
+      if (raw_vmaddr > UINT64_MAX - slide) { close(fd); return 8; }
+      uint64_t vmaddr = raw_vmaddr + slide;
+      if (vmsize > UINT64_MAX - vmaddr) { close(fd); return 8; }
       uint64_t fileoff = rd<uint64_t>(c + 40), filesize = rd<uint64_t>(c + 48);
       uint32_t initprot = rd<uint32_t>(c + 60);
       if (vmsize && vmaddr >= vm::kGuestLo) {
@@ -855,6 +927,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+        if (ai.found && i == ai.seg_cmd_index) ai_seg_mapped = true;
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -863,8 +936,16 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   close(fd);
   if (!mh) return 8;
+  *out = Image{};
   out->mh = mh;
   out->entry = entry;
+  if (filetype == 7 && ai.found && ai_seg_mapped && ai.unslid_addr <= UINT64_MAX - slide) {
+    uint64_t slid = ai.unslid_addr + slide;
+    if (vm::range_in_guest(slid, ai.size)) {
+      out->all_image_info_addr = slid;
+      out->all_image_info_size = ai.size;
+    }
+  }
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));

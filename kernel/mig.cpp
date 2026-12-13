@@ -216,12 +216,11 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   }
 }
 
-uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
+uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
   switch (flavor) {
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       if (cap < 8) return 0;
-      int32_t pid = ipc::pid_of_task(task);
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
       int32_t asid = proc::asid_of_pid(pid);
@@ -230,8 +229,22 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 32);
       return 8;
     }
-    case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-      return cap < 5 ? cap : 5;
+    case 17: {  // TASK_DYLD_INFO (XNU osfmk/mach/task_info.h)
+      // struct task_dyld_info:
+      //   mach_vm_address_t all_image_info_addr;    // 8 bytes
+      //   mach_vm_size_t    all_image_info_size;    // 8 bytes
+      //   integer_t         all_image_info_format;  // 4 bytes (TASK_DYLD_ALL_IMAGE_INFO_64 = 1)
+      // TASK_DYLD_INFO_COUNT is 5 natural_t words; legacy 4-word callers omit format.
+      uint64_t addr = 0, size = 0;
+      if (pid < 0 || !proc::dyld_info_of_pid(pid, &addr, &size)) return 0;
+      if (cap < 4) return 0;
+      memcpy(out, &addr, 8);
+      memcpy(out + 2, &size, 8);
+      if (cap == 4) return 4;
+      int32_t format = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
+      memcpy(out + 4, &format, 4);
+      return 5;
+    }
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
       memcpy(out, v, 40);
@@ -281,6 +294,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
   int32_t buf[128];
+  // XNU osfmk/kern/ipc_tt.c & task.c: a restricted task_name port may only query basic
+  // task_info flavors (not TASK_DYLD_INFO, special ports, VM ops, or task state changes).
+  if (kind == Kobj::kTaskName && rq.id != gen::MIG_task_info_from_user) {
+    n = r.simple(KERN_INVALID_ARGUMENT);
+    return 0;
+  }
   switch (rq.id) {
     case gen::MIG_host_info: case gen::MIG_host_statistics64_from_user: case gen::MIG_host_statistics_from_user: {
       int32_t flavor = arg<int32_t>(rq, 0);
@@ -332,10 +351,24 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_task_info_from_user: {
+      // task_info's simple request carries exactly flavor and output capacity after NDR.
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask && kind != Kobj::kTaskName) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       int32_t flavor = arg<int32_t>(rq, 0);
+      // XNU osfmk/kern/task.c: TASK_DYLD_INFO requires task-read/control, not task-name.
+      if (flavor == 17 && kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = task_info(static_cast<int>(rq.kobj_data), flavor, buf, cnt);
+      uint32_t got = task_info(rq.kobj_pid, flavor, buf, cnt);
       if (!got) {  // the task is gone
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;

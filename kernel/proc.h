@@ -30,7 +30,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // execve.
 [[noreturn]] void exec_image(const char* path, const char* const* argv, const char* const* envp);
 
-// The guest process is ending (exit or a fatal signal): release its kernel objects.
+// Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
@@ -60,9 +60,6 @@ void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_I
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
-// Finds children of this process that died without saying so (see proc.cpp). Returns
-// whether it has children that run.
-bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 
@@ -104,6 +101,10 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Per-task dyld_all_image_infos location (XNU TASK_DYLD_INFO / PROC_INFO_CALL_SET_DYLD_IMAGES).
+// update_dyld_info enforces XNU's one-time transition finalization rule.
+bool update_dyld_info(uint64_t addr, uint64_t size);
+bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);

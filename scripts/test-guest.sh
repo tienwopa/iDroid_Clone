@@ -13,6 +13,7 @@ TESTS="${*:-foundation installtxn spawn fork xpcreply xpcburst manyports portset
 # Android SELinux can deny the shell user pathname Unix sockets. The app and
 # local targets run this by default. A shell with permission can request it explicitly.
 if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS loopdgram"; fi
+if [ -z "$*" ]; then TESTS="$TESTS taskdyld"; fi
 failed=0
 for t in $TESTS; do
   if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then
@@ -23,6 +24,12 @@ for t in $TESTS; do
   fi
 done
 if [ -z "$*" ]; then
-  if scripts/test-host.sh 2>&1 | grep -q '^done$'; then echo "ok      locktest (host)"; else echo "FAILED  locktest (host)"; failed=1; fi
+  if host_log=$(scripts/test-host.sh 2>&1) && printf '%s\n' "$host_log" | grep -q '^done$'; then
+    echo "ok      host tests"
+  else
+    printf '%s\n' "$host_log"
+    echo "FAILED  host tests"
+    failed=1
+  fi
 fi
 exit $failed

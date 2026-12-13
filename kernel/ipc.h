@@ -34,6 +34,8 @@ void task_destroy(int task, int32_t pid);
 // A send right to task t's task port, inserted into this task's space; with a pid, only
 // while task t is that process's (0 when it is not).
 uint32_t task_port_name(int task, int32_t pid = -1);
+// A send right to the restricted task_name port.
+uint32_t task_name_port_name(int task, int32_t expected_pid);
 // Task special ports (TASK_BOOTSTRAP_PORT 4, ...): get inserts a send right into this
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);

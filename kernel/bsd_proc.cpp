@@ -12,6 +12,7 @@
 #include "log.h"
 #include "trap.h"
 #include "proc.h"
+#include "vm.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -162,9 +163,20 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
-    case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
       return Sys::ok();
+    case 0xf: {  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)
+      // dyld calls proc_set_dyld_all_image_info(buf, size) -> proc_info(0xf, getpid(), 0, 0, buf, size).
+      // Decode buffersize as uint32_t (matching XNU's proc_set_dyld_images) and allow size == 0
+      // with a non-null address; require the address/range to lie within the guest window.
+      if (pid != self) return Sys::fail(d::EINVAL_);
+      uint32_t sz = static_cast<uint32_t>(cap);
+      if (!buf || buf > UINT64_MAX - sz) return Sys::fail(d::EINVAL_);
+      if (sz ? !vm::range_in_guest(buf, sz) : (buf < vm::kGuestLo || buf >= vm::kGuestHi))
+        return Sys::fail(d::EINVAL_);
+      if (!proc::update_dyld_info(buf, sz)) return Sys::fail(d::EINVAL_);
+      return Sys::ok();
+    }
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);
       return Sys::fail(d::ENOTSUP_);
