@@ -89,7 +89,11 @@ final class UpdateCheck {
     /** Asks GitHub on a thread of its own; the answer comes on the main thread. */
     static void check(Context c, Result result) {
         final String current = currentVersion(c);
-        final boolean chinese = Locale.getDefault().getLanguage().equals("zh");
+        // The notes are written in both languages: which half is shown follows the language
+        // the settings name, and the phone's own only when there is no choice.
+        final boolean chinese = Lang.isChinese(
+                c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(Lang.KEY, Lang.SYSTEM),
+                Locale.getDefault().getLanguage());
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             Release newer = null;

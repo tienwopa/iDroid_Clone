@@ -18,6 +18,10 @@ enum class Log : uint32_t {
   kCaller = 1u << 6,   // with trap: the guest return address of each call
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
+  kFs = 1u << 8,       // the calls that name a file or a directory, with the names in them, and
+                       // their result: for a report about files, and small enough to keep for a
+                       // whole session (in a boot of iOS they were 1.0% of the trap log's lines,
+                       // which at 6-8 MB a second is forty times longer than the trap log)
 };
 
 extern uint32_t g_log_mask;

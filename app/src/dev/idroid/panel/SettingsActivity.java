@@ -27,7 +27,7 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT }
+    private enum Page { MAIN, LOGS, ABOUT, LICENSES, TEXT }
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -60,6 +60,11 @@ public final class SettingsActivity extends Activity {
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
+    }
+
+    @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(LangSwitch.wrap(base));  // the language the settings name
     }
 
     @Override
@@ -135,6 +140,7 @@ public final class SettingsActivity extends Activity {
         switch (page) {
             case MAIN: finish(); return;
             case TEXT: go(Page.LICENSES); return;
+            case LOGS: go(Page.MAIN); return;
             default: go(Page.MAIN);
         }
     }
@@ -151,6 +157,7 @@ public final class SettingsActivity extends Activity {
         updateDetail = logsDetail = null;
         switch (page) {
             case MAIN: main(); break;
+            case LOGS: logs(); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -241,9 +248,32 @@ public final class SettingsActivity extends Activity {
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
         }
         g = group(null);
+        // The language of these screens, in itself, so that it is found by someone who cannot
+        // read the screen it is on.
+        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        String language = panel.getString(Lang.KEY, Lang.SYSTEM);
+        row(g, getString(R.string.settings_language), Lang.label(language, getString(R.string.settings_language_system)),
+                v -> chooseLanguage(panel, language));
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
+        row(g, getString(R.string.settings_logs_advanced), logsSummary(), v -> go(Page.LOGS));
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        boolean logging = panel.getBoolean(KernelLog.KEY, false);
+        ui.switchRow(g, getString(R.string.settings_kernel_log),
+                getString(logging ? R.string.settings_kernel_log_on : R.string.settings_kernel_log_off),
+                logging, (button, checked) -> {
+                    panel.edit().putBoolean(KernelLog.KEY, checked).apply();
+                    button.post(this::render);  // (not inside the switch's own callback)
+                });
+        // A boot already running keeps the command line it was started with. The switch's own
+        // line, not the hint a choice of the display settings leaves: that one belongs to the
+        // card it was made in.
+        ui.footer(g, getString(R.string.settings_kernel_log_next));
+        // What the record holds is not only the calls: a report that carries it is the user's
+        // to make, and it should say so before they make it.
+        // Said whether or not the record is being written now: an archive kept from an earlier
+        // boot carries the same thing, and it is the sharing that decides who reads it.
+        ui.footer(g, getString(R.string.settings_kernel_log_warn));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         row(g, getString(R.string.exit_title), getString(R.string.exit_detail), v -> ExitReport.preview(this));
         if (Device.current(this).ios())
@@ -251,6 +281,29 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    /**
+     * The language of the app's own screens. The choice is a preference, read by every
+     * activity before it is made (LangSwitch), so the screen says it at once.
+     */
+    private void chooseLanguage(android.content.SharedPreferences prefs, String current) {
+        String[] values = new String[Lang.TAGS.length + 1];
+        String[] labels = new String[values.length];
+        values[0] = Lang.SYSTEM;
+        labels[0] = getString(R.string.settings_language_system);
+        int checked = 0;
+        for (int i = 0; i < Lang.TAGS.length; ++i) {
+            values[i + 1] = Lang.TAGS[i];
+            labels[i + 1] = Lang.label(Lang.TAGS[i], labels[0]);
+            if (Lang.TAGS[i].equals(current)) checked = i + 1;
+        }
+        ui.choose(getString(R.string.settings_language), labels, checked, which -> {
+            prefs.edit().putString(Lang.KEY, values[which]).apply();
+            // The screens already made keep the language they were made in; this one is
+            // made again, and the next one each activity opens is the choice's.
+            recreate();
+        });
     }
 
     private void chooseTurnipMode(Gpu.TurnipMode current) {
@@ -307,6 +360,115 @@ public final class SettingsActivity extends Activity {
             hint = getString(R.string.phone_next_boot);
             render();
         });
+    }
+
+    /**
+     * What an archive of the logs keeps: how much of each log, and which of its lines.
+     *
+     * The defaults were wrong for a fault that has to be reproduced on a phone: with the trap
+     * log on, ikernel writes megabytes a second while iOS starts, so the last 16 MB of it is
+     * seconds of a boot, and three quarters of those lines are `kevent`/`workq` events that
+     * say nothing about a file call. Here the size is chosen outright and a line can be
+     * required to hold a word, or to carry an error.
+     */
+    private void logs() {
+        title.setText(R.string.settings_logs_advanced);
+        final android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        int mb = LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null));
+        String[] words = LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null));
+        boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
+
+        LinearLayout g = group(null);
+        String scope = KernelLog.scope(panel.getString(KernelLog.KEY_SCOPE, null));
+        row(g, getString(R.string.logs_scope),
+                getString(KernelLog.SCOPE_FILES.equals(scope) ? R.string.logs_scope_files : R.string.logs_scope_all),
+                v -> chooseLogScope(panel, scope));
+        ui.footer(g, getString(R.string.logs_scope_detail));
+
+        row(g, getString(R.string.logs_size), mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB",
+                v -> chooseLogSize(panel, mb));
+        ui.footer(g, getString(R.string.logs_size_detail));
+
+        g = group(null);
+        String filter = panel.getString(LogOptions.KEY_FILTER, null);
+        row(g, getString(R.string.logs_filter),
+                filter == null || filter.trim().isEmpty() ? getString(R.string.logs_filter_none) : filter,
+                v -> askLogFilter(panel));
+        row(g, getString(R.string.logs_errors), getString(errors ? R.string.logs_errors_on : R.string.logs_errors_off),
+                v -> {
+                    panel.edit().putBoolean(LogOptions.KEY_ERRORS, !errors).apply();
+                    render();  // (not inside the row's own callback)
+                    body.post(this::render);
+                });
+        ui.footer(g, getString(R.string.logs_filter_detail));
+
+        g = group(null);
+        row(g, getString(R.string.logs_what), logsSummary(), null);
+    }
+
+    /** What ikernel records: every call, or the calls that name a file. */
+    private void chooseLogScope(android.content.SharedPreferences prefs, String current) {
+        String[] labels = {getString(R.string.logs_scope_all), getString(R.string.logs_scope_files)};
+        String[] scopes = {KernelLog.SCOPE_ALL, KernelLog.SCOPE_FILES};
+        int checked = KernelLog.SCOPE_FILES.equals(current) ? 1 : 0;
+        ui.choose(null, labels, checked, which -> {
+            prefs.edit().putString(KernelLog.KEY_SCOPE, scopes[which]).apply();
+            render();
+        });
+    }
+
+    /** The size of each log an archive keeps. */
+    private void chooseLogSize(android.content.SharedPreferences prefs, int current) {
+        String[] labels = new String[LogOptions.TAILS.length];
+        int checked = 0;
+        for (int i = 0; i < LogOptions.TAILS.length; ++i) {
+            int mb = LogOptions.TAILS[i];
+            labels[i] = mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB";
+            if (mb == current) checked = i;
+        }
+        ui.choose(null, labels, checked, which -> {
+            prefs.edit().putString(LogOptions.KEY_TAIL, String.valueOf(LogOptions.TAILS[which])).apply();
+            render();
+        });
+    }
+
+    /** The words a line has to hold: typed, or cleared. */
+    private void askLogFilter(android.content.SharedPreferences prefs) {
+        final android.widget.EditText box = new android.widget.EditText(this);
+        box.setSingleLine();
+        box.setHint(R.string.logs_filter_hint);
+        box.setTextColor(WHITE);
+        box.setHintTextColor(GREY);
+        box.setText(prefs.getString(LogOptions.KEY_FILTER, ""));
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, pad);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(R.string.logs_filter)
+                .setView(box)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (d, w) -> {
+                    prefs.edit().putString(LogOptions.KEY_FILTER, box.getText().toString().trim()).apply();
+                    body.post(this::render);
+                })
+                .show();
+    }
+
+    /** What the archive keeps now, said in one line under the entry. */
+    private String logsSummary() {
+        android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+        int mb = LogOptions.tailMb(panel.getString(LogOptions.KEY_TAIL, null));
+        String[] words = LogOptions.words(panel.getString(LogOptions.KEY_FILTER, null));
+        boolean errors = panel.getBoolean(LogOptions.KEY_ERRORS, false);
+        String size = mb <= 0 ? getString(R.string.logs_size_all) : mb + " MB";
+        String rule = logRule(words, errors);
+        return rule.isEmpty() ? size : size + ", " + rule;
+    }
+
+    /** What a line has to be to be kept, in the language of the screen; empty when it is anything. */
+    private String logRule(String[] words, boolean errors) {
+        if (words.length == 0) return errors ? getString(R.string.logs_rule_errors) : "";
+        String list = TextUtils.join(", ", words);
+        return getString(errors ? R.string.logs_rule_errors_and_words : R.string.logs_rule_words, list);
     }
 
     private void about() {

@@ -62,6 +62,11 @@ public final class SetupActivity extends Activity {
     private boolean switching;
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(LangSwitch.wrap(base));  // the language the settings name
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         ui = new Ui(this);

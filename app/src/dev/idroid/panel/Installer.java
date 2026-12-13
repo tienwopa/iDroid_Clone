@@ -71,7 +71,7 @@ final class Installer {
     /** Serialize extraction and cleanup on the same worker, even for multi-file shares. */
     static void handle(Activity activity, Intent intent) {
         if (intent == null || !ACTION.equals(intent.getAction()) || intent.getClipData() == null) return;
-        Context app = activity.getApplicationContext();
+        Context app = LangSwitch.app(activity);  // its status lines are in the chosen language
         // 固定选择时的系统目录。排队期间切换设备不会把安装包投递给另一个系统。
         Device device = Device.current(app);
         if (!device.ios()) return;
@@ -145,7 +145,7 @@ final class Installer {
     }
 
     static void installClip(Context context) {
-        Context c = context.getApplicationContext();
+        Context c = LangSwitch.app(context);  // as above: the status is read by the user
         worker.execute(() -> {
             File inbox = new InstallJobs(Device.PHONE.home(c)).inbox;
             // Use the IPA worker's staging names so recovery can reclaim interrupted copies.

@@ -94,6 +94,15 @@ jobs:
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java
           java -cp build/host/java-classes dev.idroid.panel.InstallJobsTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/KernelLog.java tests/host/KernelLogTest.java
+          java -cp build/host/java-classes dev.idroid.panel.KernelLogTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/Lang.java tests/host/LangTest.java
+          java -cp build/host/java-classes dev.idroid.panel.LangTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/LogOptions.java tests/host/LogOptionsTest.java
+          java -cp build/host/java-classes dev.idroid.panel.LogOptionsTest
       # The base's ikernel, for the comparison of the two (the guest job). A pull request is
       # checked out merged into its target branch, whose commit is the merge's first parent.
       - name: ikernel of the base
