@@ -2,6 +2,7 @@
 
 #include "path.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
@@ -51,6 +52,86 @@ bool to_host(const char* guest, char* host) {
   return true;
 }
 
+constexpr size_t kSysCacheSlots = 1024;
+struct SysCacheSlot {
+  std::atomic<uint32_t> seq{0};
+  uint64_t hash{0};
+  uint16_t klen{0};
+  uint16_t tlen{0};
+  uint8_t kind{0};  // 1 = dir, 2 = symlink
+  char key[256];
+  char target[256];
+};
+SysCacheSlot g_sys_cache[kSysCacheSlots];
+
+uint64_t fnv1a(const char* s, size_t n) {
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < n; ++i) {
+    h ^= static_cast<uint8_t>(s[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
+  return len >= plen && memcmp(s, p, plen) == 0 && (len == plen || s[plen] == '/');
+}
+
+bool is_cacheable_system_prefix(const char* guest, size_t len) {
+  if (len < 4 || len >= 256 || guest[0] != '/') return false;
+  if (has_prefix(guest, len, "/System", 7)) {
+    if (has_prefix(guest, len, "/System/Volumes/Data", 20)) return false;
+    if (has_prefix(guest, len, "/System/Library/Caches", 22)) return false;
+    return true;
+  }
+  if (has_prefix(guest, len, "/usr", 4)) {
+    if (has_prefix(guest, len, "/usr/local", 10)) return false;
+    return true;
+  }
+  return has_prefix(guest, len, "/bin", 4) || has_prefix(guest, len, "/sbin", 5);
+}
+
+bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_out,
+                      char* target_out, size_t* tlen_out) {
+  const SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+  if ((s1 & 1) || s1 == 0) return false;
+  if (slot.hash != h || slot.klen != klen || memcmp(slot.key, key, klen) != 0) return false;
+  uint8_t kind = slot.kind;
+  uint16_t tlen = slot.tlen;
+  if (kind == 2) {
+    if (tlen >= 256) return false;
+    memcpy(target_out, slot.target, tlen + 1);
+  }
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (slot.seq.load(std::memory_order_relaxed) != s1) return false;
+  *kind_out = kind;
+  if (tlen_out) *tlen_out = tlen;
+  return true;
+}
+
+void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
+                      const char* target, size_t tlen) {
+  if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
+  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  uint32_t s = slot.seq.load(std::memory_order_relaxed);
+  if (s & 1) return;
+  if (!slot.seq.compare_exchange_strong(s, s + 1, std::memory_order_acquire,
+                                        std::memory_order_relaxed))
+    return;
+  slot.hash = h;
+  slot.klen = static_cast<uint16_t>(klen);
+  slot.kind = kind;
+  memcpy(slot.key, key, klen + 1);
+  if (kind == 2) {
+    slot.tlen = static_cast<uint16_t>(tlen);
+    memcpy(slot.target, target, tlen + 1);
+  } else {
+    slot.tlen = 0;
+  }
+  slot.seq.store(s + 2, std::memory_order_release);
+}
+
 }  // namespace
 
 void set_root(const char* r_in) {
@@ -85,8 +166,9 @@ int chdir(const char* guest) {
   return 0;
 }
 
-int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base) {
+static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
+                        const char* base, struct stat* st_out, bool* have_st) {
+  if (have_st) *have_st = false;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
@@ -131,13 +213,41 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     if (!append(out, &olen, pending + pos, n)) return darwin::ENAMETOOLONG_;
     pos = end;
     if (last && !follow_last) break;
+    const bool cacheable = !nofollow && is_cacheable_system_prefix(out, olen);
+    uint64_t ch = 0;
+    ssize_t ln = 0;
+    if (cacheable) {
+      ch = fnv1a(out, olen);
+      uint8_t ckind = 0;
+      size_t clen = 0;
+      if (sys_cache_lookup(out, olen, ch, &ckind, link, &clen)) {
+        if (ckind == 1 && !last) continue;
+        if (ckind == 2) {
+          ln = static_cast<ssize_t>(clen);
+          goto follow_link;
+        }
+      }
+    }
     if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
     struct stat st;
-    if (lstat(tmp, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+    if (lstat(tmp, &st) != 0) continue;
+    if (!S_ISLNK(st.st_mode)) {
+      if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
+      if (last && follow_last && st_out && have_st) {
+        *st_out = st;
+        *have_st = true;
+      }
+      continue;
+    }
     if (nofollow || ++links > 32) return darwin::ELOOP_;
-    ssize_t ln = readlink(tmp, link, sizeof link - 1);
+    ln = readlink(tmp, link, sizeof link - 1);
     if (ln <= 0) continue;
     link[ln] = 0;
+    if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
+    goto do_rewrite;
+  follow_link:
+    if (nofollow || ++links > 32) return darwin::ELOOP_;
+  do_rewrite:
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;
@@ -150,12 +260,23 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (guest_out) memcpy(guest_out, out, olen + 1);
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
+    if (have_st) *have_st = false;
     memcpy(host_out, out, olen + 1);
     return 0;
   }
   if (!to_host(out, host_out)) return darwin::ENAMETOOLONG_;
   ILOG(kPath, "path %s -> %s", guest, host_out);
   return 0;
+}
+
+int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
+            const char* base) {
+  return resolve_impl(guest, follow_last, host_out, guest_out, base, nullptr, nullptr);
+}
+
+int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
+                 bool* have_st, const char* base) {
+  return resolve_impl(guest, follow_last, host_out, nullptr, base, st_out, have_st);
 }
 
 namespace {
