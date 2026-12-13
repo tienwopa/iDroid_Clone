@@ -160,6 +160,9 @@
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
     <string name="settings_watch_charger_off">On the wrist, running on its battery</string>
     <string name="settings_device_busy">A firmware is being downloaded or installed. Pause it or let it finish first.</string>
+    <string name="settings_cap60">Limit to 60 Hz</string>
+    <string name="settings_cap60_on">Draws up to 60 frames a second: steadier motion and less battery use</string>
+    <string name="settings_cap60_off">Draws as fast as this screen refreshes, up to %1$d Hz</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>
     <string name="settings_turnip_safe">Safe (No UBWC)</string>

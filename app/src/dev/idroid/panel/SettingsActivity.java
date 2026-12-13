@@ -216,6 +216,21 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        float allowed = Gpu.allowedRate(this, false);
+        if (allowed > Gpu.CAP_HZ + 1) {
+            // A screen faster than 60 Hz: iOS draws at its rate unless limited here.
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(Gpu.CAP_60, false);
+            LinearLayout rate = group(null);
+            ui.switchRow(rate, getString(R.string.settings_cap60),
+                    on ? getString(R.string.settings_cap60_on)
+                       : getString(R.string.settings_cap60_off, Math.round(allowed)), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(Gpu.CAP_60, checked).apply();
+                        button.post(this::render);
+                    });
+            ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
+        }
         if (Gpu.carriesTurnip(this)) {
             Gpu.TurnipMode mode = Gpu.TurnipMode.current(this);
             LinearLayout gpu = group(null);

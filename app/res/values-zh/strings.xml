@@ -158,6 +158,9 @@
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用电池</string>
     <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
+    <string name="settings_cap60">限制为 60 Hz</string>
+    <string name="settings_cap60_on">每秒最多绘制 60 帧：画面更平稳，也更省电</string>
+    <string name="settings_cap60_off">按此屏幕的刷新率绘制，最高 %1$d Hz</string>
     <string name="settings_turnip_mode">Turnip GPU 模式</string>
     <string name="settings_turnip_detail">%1$s · 下次启动时生效</string>
     <string name="settings_turnip_safe">安全模式（禁用 UBWC）</string>
