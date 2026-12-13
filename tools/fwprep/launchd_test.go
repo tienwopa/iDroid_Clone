@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/blacktop/go-plist"
 )
@@ -1202,4 +1203,60 @@ func TestRefreshMacLoginHint(t *testing.T) {
 			t.Errorf("cache-patches.version = %q (%v), want %q (repairMacOSData should have run)", b, err, macCachePatchVersion)
 		}
 	})
+}
+
+func TestLocationJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-location")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if job := read()[locationJobKey]; !reflect.DeepEqual(job, locationJob()) {
+		t.Fatalf("location job = %#v", job)
+	}
+	// Once there, the cache is left as it is.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(cache)
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(cache); !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the cache was written again")
+	}
+	// Without the daemon, no job.
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := read()[locationJobKey]; ok {
+		t.Fatal("the location job stayed without its daemon")
+	}
 }
