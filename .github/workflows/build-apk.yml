@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Manual GitHub Actions workflow to build iDroid APK directly on standard GitHub-hosted
+# macOS runners (macos-latest), without requiring the upstream self-hosted `xcode-27` runner.
+# Kept separate from `.github/workflows/apk.yml` to avoid merge conflicts with upstream.
+
+name: Build APK (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Chế độ build (full-gpu: đầy đủ GPU + driver, fast-cpu: build nhanh không GPU)'
+        required: true
+        default: 'full-gpu'
+        type: choice
+        options:
+          - full-gpu
+          - fast-cpu
+      build_driver:
+        description: 'Build kèm driver Mesa Turnip/PanVK (chỉ áp dụng cho full-gpu)'
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: 'Tự động đăng file APK lên mục GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-apk-manual-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      RVG_COMMITTED_METALLIBS: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Xcode, Android SDK/NDK & build tools
+        run: |
+          set -euo pipefail
+
+          # Auto-select the newest Xcode installed on the runner
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "DEVELOPER_DIR=$LATEST_XCODE/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$LATEST_XCODE/Contents/Developer"
+          fi
+          echo "Using Xcode: $(xcodebuild -version | head -1)"
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+          # Ensure CMake and Ninja are available
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+
+          # Ensure Android SDK, NDK 29, Platform 36, and Build-Tools are installed
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            SDK="$HOME/Library/Android/sdk"
+          fi
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1 || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          NDK_VER="29.0.14206865"
+          if [ ! -d "$SDK/ndk/$NDK_VER" ]; then
+            echo "Installing Android NDK $NDK_VER..."
+            yes | "$SDKMANAGER" --sdk_root="$SDK" "ndk;$NDK_VER" >/dev/null
+          fi
+          if [ ! -f "$SDK/platforms/android-36/android.jar" ]; then
+            echo "Installing Android platform 36..."
+            yes | "$SDKMANAGER" --sdk_root="$SDK" "platforms;android-36" >/dev/null
+          fi
+          if [ -z "$(ls -A "$SDK/build-tools" 2>/dev/null || true)" ]; then
+            echo "Installing Android build-tools 36.0.0..."
+            yes | "$SDKMANAGER" --sdk_root="$SDK" "build-tools;36.0.0" >/dev/null
+          fi
+
+          echo "ANDROID_NDK=$SDK/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          test -d "$SDK/ndk/$NDK_VER"
+          test -f "$SDK/platforms/android-36/android.jar"
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Cache GPU Rust sources & Cargo
+        if: inputs.build_mode == 'full-gpu'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: manual-gpu2-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**') }}
+          restore-keys: manual-gpu2-
+
+      - name: Cache Mesa Turnip/PanVK drivers
+        if: inputs.build_mode == 'full-gpu' && inputs.build_driver
+        uses: actions/cache@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: manual-driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh') }}
+
+      - name: Cache Metal bundles
+        if: inputs.build_mode == 'full-gpu'
+        uses: actions/cache@v6
+        id: bundle
+        with:
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
+            build/gpu/bundle-mac/reims-graphics.bundle
+          key: manual-bundle-${{ hashFiles('gpu/sources.lock', 'gpu/patches/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - name: Prepare GPU sources & Rust toolchain
+        if: inputs.build_mode == 'full-gpu'
+        run: |
+          set -euo pipefail
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + 2>/dev/null || true
+            scripts/gpu-sources.sh
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: Build ikernel
+        run: scripts/build.sh
+
+      - name: Build iOS guest components (camera, audio, installer, DNS)
+        run: |
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+
+      - name: Build GPU library, Metal bundle & host
+        if: inputs.build_mode == 'full-gpu'
+        env:
+          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+
+      - name: Build Turnip/PanVK drivers & libadrenotools
+        if: inputs.build_mode == 'full-gpu' && inputs.build_driver && steps.driver.outputs.cache-hit != 'true'
+        run: |
+          brew install meson bison flex glslang
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
+
+      - name: Setup signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            echo "Using repository ANDROID_KEYSTORE secret."
+          else
+            echo "::notice::Không có secret ANDROID_KEYSTORE — APK sẽ được ký bằng debug key tự tạo."
+          fi
+
+      - name: Build APK
+        id: apk
+        run: |
+          set -euo pipefail
+          scripts/build-apk.sh | tee build/apk.log
+          VERSION="$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log || true)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          MODE="${{ inputs.build_mode }}"
+          NAME="iDroid-${SHORT_SHA}-${MODE}"
+          mkdir -p out
+          cp build/apk/idroid.apk "out/${NAME}.apk"
+          (cd out && shasum -a 256 "${NAME}.apk" | tee "${NAME}.apk.sha256")
+          echo "NAME=${NAME}" >> "$GITHUB_ENV"
+          echo "VERSION=${VERSION:-$SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (optional)
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="build-${SHORT_SHA}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "out/${NAME}.apk" "out/${NAME}.apk.sha256" --clobber
+          else
+            gh release create "$TAG" "out/${NAME}.apk" "out/${NAME}.apk.sha256" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "iDroid ${VERSION} (${{ inputs.build_mode }})" \
+              --notes "Build trực tiếp từ GitHub Actions (commit \`${SHORT_SHA}\`, mode: \`${{ inputs.build_mode }}\`)."
+          fi
