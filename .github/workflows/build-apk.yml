@@ -27,6 +27,16 @@ on:
         required: false
         default: false
         type: boolean
+      version_name:
+        description: 'Tên phiên bản tùy chỉnh (VD: 0.8.0-d9300). Để trống để tự lấy từ git tag'
+        required: false
+        default: ''
+        type: string
+      version_code:
+        description: 'Mã phiên bản số nguyên (VD: 5000, phải >= bản cũ để cài đè). Để trống để tự tính'
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: build-apk-manual-${{ github.ref }}
@@ -187,13 +197,31 @@ jobs:
 
       - name: Build APK
         id: apk
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
         run: |
           set -euo pipefail
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            export VERSION_NAME="$INPUT_VERSION_NAME"
+          fi
+          if [ -n "$INPUT_VERSION_CODE" ]; then
+            if ! [[ "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::version_code phải là số nguyên dương (ví dụ: 5000), nhận được: '$INPUT_VERSION_CODE'"
+              exit 1
+            fi
+            export VERSION_CODE="$INPUT_VERSION_CODE"
+          fi
           scripts/build-apk.sh | tee build/apk.log
           VERSION="$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log || true)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           MODE="${{ inputs.build_mode }}"
-          NAME="iDroid-${SHORT_SHA}-${MODE}"
+          SAFE_VER="${VERSION//\//-}"
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            NAME="iDroid-${SAFE_VER}-${MODE}"
+          else
+            NAME="iDroid-${SHORT_SHA}-${MODE}"
+          fi
           mkdir -p out
           cp build/apk/idroid.apk "out/${NAME}.apk"
           (cd out && shasum -a 256 "${NAME}.apk" | tee "${NAME}.apk.sha256")
