@@ -7,6 +7,8 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Safari tiles and cached IOSurface rows](surface-cache-alignment.md) — why a tile can
+  disappear on restore or after a repaint, and how to check both cases.
 - [In-place attachment reads (`[[color(n)]]`) on Adreno](in-place-attachment-reads.md) —
   root-cause analysis of the App Library / Today View speckle on Adreno 840 (four stacked
   causes, including the Qualcomm FlexRender single-subpass bug), the four-part fix in
@@ -21,5 +23,5 @@ drivers). For build instructions, architecture overview, and test commands, see
   (#915), its probe, and why metal2vulkan converts a narrow unsigned integer as signed.
 - [Frame rate on PowerVR C-Series (Pixel 11 Pro, Tensor G6)](powervr.md) — measuring without
   root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
-  without it, 100–109 with it), and the fewer bytes synced and copied in per frame (announced
-  host writes).
+  without it, 100–109 with it), the fewer bytes synced and copied in per frame (announced
+  host writes), and the D-Series on the Pixel 10 Pro (101–109 on the same drags).

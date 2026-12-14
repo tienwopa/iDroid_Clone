@@ -3,6 +3,7 @@
 // A fileport passed as a special port must preserve the open file description
 // even if the original name is gone. Reopening a /proc path fails both tests.
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <poll.h>
@@ -76,6 +77,9 @@ int main(void) {
   char path[] = "/tmp/idroid-fileport-XXXXXX";
   int tmp = mkstemp(path);
   assert(tmp >= 0);
+  // The first inherited queue occupies fd 2000 on a fresh ikernel.
+  assert(dup2(tmp, 2000) == -1 && errno == EBADF);
+  assert(close(2000) == -1 && errno == EBADF);
   record_lock(tmp);
   close(tmp);
   int file = open(path, O_RDONLY);

@@ -9,6 +9,7 @@
 // until a write occurs (on_write_fault / prepare_write), allowing repeated mach_vm_copy +
 // make_entry(VM_COPY) handoffs (e.g. lsd's 11.5 MiB CSStore) to run zero-copy.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::memobj {
@@ -65,7 +66,8 @@ int zero(uint64_t addr, uint64_t size);
 // CONFIG_SPECULATIVE_PAGE_FAULT, while rejecting instruction-fetch and user-sent signals)
 // and delegates to on_write_fault(). If `addr` lies in a write-protected CoW snapshot range
 // whose logical protection includes PROT_WRITE, restores writable protection (letting Linux
-// MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+// MAP_PRIVATE CoW duplicate only touched pages) and returns true. Another writer already
+// faulting on that range can retry once after the first removed the guard.
 bool on_write_fault(uint64_t addr);
 bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 
@@ -74,9 +76,29 @@ bool handle_write_fault(int sig, int si_code, uint64_t pc, uint64_t addr);
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
+// What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
+// logical protection. False: nothing above.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool region(uint64_t at, Region* out);
+
 // Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
 void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h).
+void note_region(uint64_t addr, uint64_t len);
+// Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
+// Advances the per-process VMA snapshot generation. Any path that creates, replaces,
+// unmaps, or changes protection on a host mapping in [vm::kGuestLo, vm::guest_hi()) must
+// call bump_maps_gen() after its final mmap/munmap/mprotect/mremap syscall completes so
+// concurrent mach_vm_region snapshots never retain pre-mutation or intermediate reservations.
+inline std::atomic<uint64_t> g_maps_gen{1};
+inline void bump_maps_gen() { g_maps_gen.fetch_add(1, std::memory_order_release); }
 void reset_local();
 void reset_lock_after_fork();
 

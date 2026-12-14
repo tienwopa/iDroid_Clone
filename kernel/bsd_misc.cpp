@@ -19,6 +19,8 @@
 #include "ipc.h"
 #include "loader.h"
 #include "log.h"
+#include "path.h"
+#include "mig.h"
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
@@ -26,6 +28,8 @@
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -155,7 +159,15 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
   if (torch::is_writable_fd(fd)) return Sys::fail(d::EPERM_);
   if (!vm::range_in_guest(name_out, sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
   uint64_t key = fileport::keep(fd);
-  if (!key) return Sys::fail(d::err(errno));
+  if (!key) {
+    int error = errno;
+    // A child inherits the warning state, but has its own descriptor table.
+    static std::atomic<pid_t> warned{0};
+    pid_t pid = getpid();
+    if (error != EBADF && warned.exchange(pid) != pid)
+      logf("ikernel: %s: no fileport for fd %d: %s", g_exe_path, fd, strerror(error));
+    return Sys::fail(d::err(error));
+  }
   uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
   if (!name || idroid_guest_store32(gp<void>(name_out), name) < 0) {
     if (name) ipc::port_deallocate(name);
@@ -259,8 +271,43 @@ int32_t audit_auid_of(int32_t asid) {
   return s ? s->auid : -1;
 }
 
+// launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a
+// restart by it when ikernel.reboot is missing.
+constexpr int kRebootHaltStatus = 'H', kRebootRestartStatus = 'R';
+
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   switch (n) {
+    case B_reboot: {
+      // reboot(howto, message): launchd ends a shut down or a restart with it, once its jobs
+      // have ended (tiann/iDroid#264: Power Off stayed on the spinner, the call answered
+      // ENOSYS). Here the system ends: launchd's process exits, and a file beside the root
+      // tells the app whether to boot again (RB_HALT, 0x8, clear) or not. The app ends what
+      // is left of the system's processes. Only launchd may; others get EPERM, as a process
+      // without the privilege would on XNU.
+      const uint32_t howto = static_cast<uint32_t>(a[0]);
+      const bool halt = howto & 0x8;
+      const int32_t pid = proc::self_pid();
+      logf("ikernel: reboot(%#x) from pid %d: %s", howto, pid, pid != 1 ? "refused" : halt ? "shut down" : "restart");
+      if (pid != 1) {
+        *out = Sys::fail(d::EPERM_);
+        return true;
+      }
+      // Said twice: in the file, and in launchd's exit status ('H' or 'R'), which the app
+      // reads when the file could not be written whole.
+      char marker[path::kMax + 32];
+      snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
+      const char* word = halt ? "halt\n" : "restart\n";
+      FILE* f = fopen(marker, "w");
+      bool written = f && fputs(word, f) >= 0;
+      if (f && fclose(f) != 0) written = false;
+      if (!written) {
+        logf("ikernel: %s: %s", marker, strerror(errno));
+        unlink(marker);  // a partial file is no answer; the status still is
+      }
+      const int status = halt ? kRebootHaltStatus : kRebootRestartStatus;
+      proc::on_exit(status << 8);
+      _exit(status);
+    }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
@@ -279,6 +326,9 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_get_level:
       if (a[0]) { int32_t lvl = proc::memorystatus_level(); memcpy(gp<uint8_t>(a[0]), &lvl, 4); }
       *out = Sys::ok();
+      return true;
+    case B_memorystatus_available_memory:
+      *out = Sys::ok(mig::self_limit_bytes_remaining());
       return true;
     case B_proc_rlimit_control:
     case B_process_policy:
@@ -583,7 +633,31 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();
       return true;
-    case B_task_read_for_pid:
+    case B_task_read_for_pid: {
+      // sysmond needs task_info, not a task control port.
+      auto fail = [&](int err) {
+        uint32_t zero = 0;
+        copy_out(a[2], &zero, sizeof zero);
+        *out = Sys::fail(err);
+        return true;
+      };
+      int32_t pid = static_cast<int32_t>(a[1]);
+      if (pid == 0) return fail(d::EPERM_);
+      if (static_cast<uint32_t>(a[0]) != ipc::kTaskName) return fail(d::EINVAL_);
+      int task = pid > 0 ? proc::task_of_pid(pid) : -1;
+      if (task < 0) return fail(d::ESRCH_);
+      if (proc::cred().euid != 0 && pid != proc::self_pid()) return fail(d::EPERM_);
+      uint64_t handle = (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 32) |
+                        static_cast<uint32_t>(task);
+      uint32_t name = ipc::kobject_port(mig::Kobj::kTaskInfo, handle);
+      if (!copy_out(a[2], &name, sizeof name)) {
+        ipc::port_deallocate(name);
+        *out = Sys::fail(d::EFAULT_);
+      } else {
+        *out = Sys::ok();
+      }
+      return true;
+    }
     case B_task_inspect_for_pid:
       *out = Sys::fail(d::EPERM_);
       return true;

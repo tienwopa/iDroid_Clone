@@ -29,7 +29,6 @@ namespace {
 // A port carries a generation as well as a slot. Never recycle a live port
 // just because another process has made a few thousand fileports since.
 constexpr unsigned kSlots = 4096;
-constexpr int kPrivate = 2000;
 struct Entry {
   uint64_t key;
   pid_t owner;  // zero for a queue inherited by all tasks
@@ -254,6 +253,31 @@ bool can_duplicate() {
 }
 
 }  // namespace
+
+// Android init normally supplies this limit. Linux shells and containers
+// often start with only 1024, too few for even the first private queue.
+bool raise_open_files(rlimit& was, rlimit& now) {
+  if (getrlimit(RLIMIT_NOFILE, &was)) return false;
+  now = was;
+  if (was.rlim_cur >= kOpenFiles) return true;
+  rlimit want{kOpenFiles, was.rlim_max > kOpenFiles ? was.rlim_max : kOpenFiles};
+  if (setrlimit(RLIMIT_NOFILE, &want) && was.rlim_max < kOpenFiles) {
+    // Raising the hard limit may be denied even to uid 0 in a container.
+    want = {was.rlim_max, was.rlim_max};
+    setrlimit(RLIMIT_NOFILE, &want);
+  }
+  return getrlimit(RLIMIT_NOFILE, &now) == 0;
+}
+
+// All tasks must retain the same queue endpoints across forks. Only
+// reserve descriptors actually allocated, not the entire high range.
+bool is_endpoint(int fd) {
+  if (fd < kPrivate) return false;
+  if (fd == client || fd == server) return true;
+  for (unsigned i = 0; i < nshared; ++i)
+    if (fd == shared[i].send || fd == shared[i].receive) return true;
+  return false;
+}
 
 void init(bool try_pidfd) {
   table = shm::make<Table>();

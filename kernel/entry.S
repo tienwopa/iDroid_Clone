@@ -18,11 +18,14 @@
 #define TH_MAGIC    0
 #define TH_X18      8
 #define TH_TPIDR    48
-#define TH_TMP15    64
-#define TH_TMP16    72
-#define TH_FAST_Q   80
-#define TH_FAST_UC  592
-#define TH_FAST_MC  (TH_FAST_UC + 176)
+#define TH_TMP15        64
+#define TH_TMP16        72
+#define TH_PENDING_SIGS 80
+#define TH_SIGMASK      84
+#define TH_SUSPEND      88
+#define TH_FAST_Q       96
+#define TH_FAST_UC      608
+#define TH_FAST_MC      (TH_FAST_UC + 176)
 #define MC_REGS     8
 #define MC_SP       256
 #define MC_PC       264
@@ -78,6 +81,60 @@ idroid_enter_guest_regs:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
+    // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
+    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result) and x17
+    // (trampoline scratch).
+    ldr  w16, [x17, #TH_TMP16]
+    add  w15, w16, #3
+    cbz  w15, .Lfast_time
+    add  w15, w16, #4
+    cbz  w15, .Lfast_time
+    b    .Lfast_svc_slow
+
+.Lfast_time:
+    // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, child
+    // auto-reap, or any unmasked guest signal is pending, so tight clock loops cannot
+    // defer signal delivery or suspend. Auto-reap is checked as call_leave() does: with
+    // SIGCHLD ignored, a later child exit only sets the process's child_exited flag, so
+    // the slow path must run whenever auto-reaping is on.
+    ldr  w15, [x17, #TH_SUSPEND]
+    cbnz w15, .Lfast_svc_slow
+    adrp x15, g_need_reap_children
+    ldrb w15, [x15, :lo12:g_need_reap_children]
+    cbnz w15, .Lfast_svc_slow
+    adrp x15, g_sigchld_autoreap
+    ldrb w15, [x15, :lo12:g_sigchld_autoreap]
+    cbnz w15, .Lfast_svc_slow
+    ldr  w15, [x17, #TH_PENDING_SIGS]
+    adrp x16, g_pending_guest_sigs
+    ldr  w16, [x16, :lo12:g_pending_guest_sigs]
+    orr  w15, w15, w16
+    cbz  w15, .Lfast_time_no_sig
+    ldr  w16, [x17, #TH_SIGMASK]
+    bic  w15, w15, w16
+    cbnz w15, .Lfast_svc_slow
+.Lfast_time_no_sig:
+    adrp x15, g_fast_time_mode
+    ldr  w15, [x15, :lo12:g_fast_time_mode]
+    cbz  w15, .Lfast_svc_slow
+    isb
+    mrs  x0, cntvct_el0
+    adrp x16, g_fast_time_boot_cnt
+    ldr  x16, [x16, :lo12:g_fast_time_boot_cnt]
+    sub  x0, x0, x16
+    sub  w15, w15, #1
+    cbz  w15, .Lfast_time_add_base
+    add  x0, x0, x0, lsr #2
+.Lfast_time_add_base:
+    movz x15, #0x3600
+    movk x15, #0x016e, lsl #16
+    add  x0, x0, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #TH_FAST_MC + MC_PC]
+    br   x17
+
+.Lfast_svc_slow:
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext
     stp x0,  x1,  [x16, #MC_REGS + 0*8]
     stp x2,  x3,  [x16, #MC_REGS + 2*8]

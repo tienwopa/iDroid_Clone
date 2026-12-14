@@ -21,6 +21,7 @@
 #include "gpu.h"
 #include "ipc.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "vm.h"
@@ -41,7 +42,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 
 // State every client reads through the pointer at reply + 8 (offsets from
 // IOSurface.framework's accessors).
-constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDisplayable = 0x2d;
+constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDisplayable = 0x2d,
+                   kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -127,7 +129,7 @@ constexpr uint64_t kRowAlign = 64;
 // creator's or its format's, not a guess. `extent` is what full rows of the stride take, which a
 // size the creator gave may stop short of.
 bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint64_t bytes,
-                 uint64_t row_align, bool bytes_known, uint64_t& stride, uint64_t& size,
+                 uint64_t row_align, bool bytes_known, uint64_t lead, uint64_t& stride, uint64_t& size,
                  uint64_t& extent) {
   const uint64_t columns = width / ew + (width % ew != 0);
   const uint64_t rows = height / eh + (height % eh != 0);
@@ -144,13 +146,14 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   }
   if (__builtin_mul_overflow(rows, stride, &extent)) return false;
   if (!size) {
-    size = extent;
+    if (lead > UINT64_MAX - extent) return false;
+    size = lead + extent;
     return true;
   }
   // A caller may size the buffer to the last row's elements without trailing stride padding
   // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
   const uint64_t min_extent = rows ? (rows - 1) * stride + row_bytes : 0;
-  return min_extent <= size;
+  return lead <= size && min_extent <= size - lead;
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
@@ -188,6 +191,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+  memobj::bump_maps_gen();
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   return true;
@@ -258,7 +262,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   u64(0x28, p.width);
   u64(0x30, p.height);
   u64(0x38, p.bytes_per_row);
-  u64(0x40, 0);  // offset
+  u64(0x40, p.offset);
   u32(0x48, p.pixel_format);
   u32(0x58, p.plane_count);
   u16(0x60, p.bytes_per_element);
@@ -271,6 +275,7 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
     const Plane& pl = p.planes[i];
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
+    u64(o + 0x10, pl.base);
     u64(o + 0x18, pl.offset);
     u64(o + 0x20, pl.bytes_per_row);
     u64(o + 0x28, pl.size);
@@ -306,8 +311,73 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 namespace {
 
+// Apple's lossless-compression formats (the '&' ones) are served as their linear
+// equivalents: nothing here compresses or decompresses, so a surface asked for in a
+// compressed format is backed linearly and reported as the linear format — which every
+// reader and writer (the guest's Metal, the GPU host) then agrees on. All four
+// compressed formats arrive from the guest with 16x16 compressed-tile plane geometry
+// (element_width=16, element_height=16, bytes_per_element=1024/2048/256) and a
+// compressed alloc_size estimate: strip that tile geometry so layout_at() derives true
+// linear strides and plane offsets, otherwise reims-vgpu sees a tile-row bytes_per_row
+// (e.g. 98304 for 1536px) and refuses BufferTextureLayout. Only the four asked for
+// today are mapped (&BGA is Lossless_32BGRA, &RhA Lossless_64RGBAHalf, &w3r the AGX
+// form of w30r, &b38 the two-plane form of b3a8); any other '&' format is left as-is
+// for the caller in method() to refuse with Unsupported before layout (#949, #1045).
+void compress_normalize(Props& p) {
+  auto clear_compressed_single = [&](uint32_t linear_fmt, uint16_t bpe) {
+    if (p.plane_count) {
+      if (!p.width) p.width = p.planes[0].width;
+      if (!p.height) p.height = p.planes[0].height;
+    }
+    p.pixel_format = linear_fmt;
+    p.plane_count = 0;
+    p.offset = 0;
+    p.bytes_per_row = 0;
+    p.alloc_size = 0;
+    p.bytes_per_element = bpe;
+    p.element_width = 1;
+    p.element_height = 1;
+  };
+  switch (p.pixel_format) {
+    case 0x26424741: clear_compressed_single(0x42475241, 4); break;  // &BGA -> BGRA
+    case 0x26526841: clear_compressed_single(0x52476841, 8); break;  // &RhA -> RGhA
+    case 0x26773372: clear_compressed_single(0x77333072, 4); break;  // &w3r -> w30r
+    case 0x26623338: {  // &b38 -> b3a8 (10-bit color plane + 8-bit alpha plane)
+      p.pixel_format = 0x62336138;
+      p.alloc_size = 0;
+      p.bytes_per_row = 0;
+      p.bytes_per_element = 0;
+      p.element_width = 1;
+      p.element_height = 1;
+      if (!p.plane_count) {
+        p.plane_count = 2;
+        p.planes[0] = {p.width, p.height, 0, 0, 0, 4, 1, 1};
+        p.planes[1] = {p.width, p.height, 0, 0, 0, 1, 1, 1};
+      } else {
+        for (uint32_t i = 0; i < p.plane_count && i < 4; ++i) {
+          Plane& pl = p.planes[i];
+          if (!pl.width) pl.width = p.width;
+          if (!pl.height) pl.height = p.height;
+          pl.base = 0;
+          pl.has_base = false;
+          pl.offset = 0;
+          pl.bytes_per_row = 0;
+          pl.size = 0;
+          pl.element_width = 1;
+          pl.element_height = 1;
+        }
+        p.planes[0].bytes_per_element = 4;
+        if (p.plane_count > 1) p.planes[1].bytes_per_element = 1;
+      }
+      break;
+    }
+    default: break;
+  }
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
+  compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
@@ -324,6 +394,7 @@ bool layout_at(Props& p, uint64_t row_align) {
   // upload and write-back) moves each plane's rows at their stride, the last one's padding too.
   uint64_t backed = 0;
   if (p.plane_count) {
+    p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
     uint64_t at = 0;
     for (uint32_t i = 0; i < p.plane_count; ++i) {
       Plane& pl = p.planes[i];
@@ -331,14 +402,21 @@ bool layout_at(Props& p, uint64_t row_align) {
       if (!pl.element_height) pl.element_height = 1;
       const bool bytes_known = pl.bytes_per_element != 0;
       if (!pl.bytes_per_element) pl.bytes_per_element = 1;
+      if (pl.has_base) {
+        if (!pl.offset) pl.offset = pl.base;
+        if (pl.base > pl.offset) return false;
+      } else {
+        if (!pl.offset && i) pl.offset = align(at, row_align);
+        pl.base = pl.offset;
+      }
+      const uint64_t lead = pl.offset - pl.base;
       uint64_t extent;
       if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, pl.bytes_per_row, pl.size, extent)) return false;
-      if (!pl.offset && i) pl.offset = align(at, row_align);
-      if (pl.offset > (1ull << 31) || pl.size > (1ull << 31) - pl.offset) return false;
-      if (extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.offset + pl.size);
-      backed = std::max(backed, pl.offset + extent);
+                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
+      if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
+      if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
+      at = std::max(at, pl.base + pl.size);
+      backed = std::max(backed, std::max(pl.base + pl.size, pl.offset + extent));
     }
     if (!p.alloc_size) p.alloc_size = at;
     if (p.alloc_size < at) return false;
@@ -352,12 +430,14 @@ bool layout_at(Props& p, uint64_t row_align) {
         case 0x4c303068: case 0x4c303136: case 0x32433038: p.bytes_per_element = 2; break;  // L00h L016 2C08
         case 0x32433066: case 0x52476841: p.bytes_per_element = 8; break;  // 2C0f RGhA
         case 0x52476641: p.bytes_per_element = 16; break;  // RGfA
-        case 0x42475241: case 0x52474241: p.bytes_per_element = 4; break;  // BGRA RGBA
+        case 0x42475241: case 0x52474241: case 0x77333072: p.bytes_per_element = 4; break;  // BGRA RGBA w30r
         default: p.bytes_per_element = 4; bytes_known = false;
       }
     }
     if (!layout_rows(p.width, p.height, p.element_width, p.element_height, p.bytes_per_element,
-                     row_align, bytes_known, p.bytes_per_row, p.alloc_size, backed)) return false;
+                     row_align, bytes_known, p.offset, p.bytes_per_row, p.alloc_size, backed)) return false;
+    if (p.offset > (1ull << 31) || backed > (1ull << 31) - p.offset) return false;
+    backed += p.offset;
   }
   // A size the creator gave that stops short of the last row's padding is backed to the end of
   // that padding, so that no copy of whole rows passes the surface's memory.
@@ -374,7 +454,7 @@ bool planes_overlap(const Props& p) {
     for (uint32_t j = i + 1; j < p.plane_count; ++j) {
       const Plane& a = p.planes[i];
       const Plane& b = p.planes[j];
-      if (a.size && b.size && a.offset < b.offset + b.size && b.offset < a.offset + a.size) return true;
+      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
     }
   return false;
 }
@@ -396,7 +476,7 @@ bool layout(Props& p) {
       return true;
     }
   }
-  return layout_at(p, kRowAlign);
+  return layout_at(p, kRowAlign) && !planes_overlap(p);
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
@@ -446,21 +526,50 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
        n == limit ? " (no more of these from this process)" : "");
 }
 
+// Which bytes each bit of a change stands for, as IOSurface.framework compares them to make the
+// mask it sends (the fields have no public names; 0x4000, the byte at 100, is whether the colour
+// is not multiplied by its alpha).
+void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint64_t changed) {
+  static constexpr struct { uint8_t offset, size; } kFields[] = {
+      {0, 32},  {32, 16}, {48, 8},  {56, 1},  {57, 1},  {58, 1},  {59, 1},   {60, 1},
+      {61, 1},  {62, 1},  {63, 1},  {64, 24}, {88, 4},  {92, 8},  {100, 1},  {104, 8},
+      {112, 4}, {101, 1}, {102, 1}, {116, 12}, {128, 2}, {130, 2}};
+  for (size_t bit = 0; bit < sizeof kFields / sizeof kFields[0]; ++bit) {
+    const auto& f = kFields[bit];
+    if (!(changed >> bit & 1) || f.offset + uint64_t{f.size} > have) continue;
+    if (from) memcpy(at + f.offset, from + f.offset, f.size);
+    else memset(at + f.offset, 0, f.size);
+  }
+}
+
+// The same in the state page of surface id, where every client reads them.
+static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
+  if (have > kBulkAttachments) return kIOReturnBadArgument;
+  Local l;
+  if (!local(id, &l)) return kIOReturnNotFound;
+  shm::Hold h(g->lock);  // two processes changing different ones
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(l.addr + kStBulk), from, have, changed);
+  return 0;
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
+      Props p = *props;
+      // Normalize recognized compressed formats first, then refuse any remaining '&'
+      // format with Unsupported *before* layout validation: a caller that cannot get
+      // a compressed surface retries with a linear one (WebKit does, through
+      // CVPixelBufferCreate's fallback), and an unmapped compressed size that cannot
+      // satisfy the generic layout must not turn that retry signal into BadArgument.
+      // An allocation that succeeded would leave its tiles blank, since nothing here
+      // compresses or decompresses them.
+      compress_normalize(p);
+      if ((p.pixel_format >> 24) == '&') {
         create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
-      Props p = *props;
       if (!layout(p)) {
         create_failed("no layout", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
@@ -536,10 +645,22 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
+    case 27: {  // set bulk attachments
+      // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
+      // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
+      // 0x98. There is no call to read them: every client does so in the state page.
+      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      uint64_t have, changed;
+      uint32_t id;
+      memcpy(&have, struct_in.data() + 0x88, 8);
+      memcpy(&changed, struct_in.data() + 0x90, 8);
+      memcpy(&id, struct_in.data() + 0x98, 4);
+      return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
+    }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
       return kIOReturnUnsupported;
@@ -585,8 +706,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8: case 9:  // remove bridged values / bulk attachments
+    case 8:  // remove bridged values
       return 0;
+    case 9:  // remove bulk attachments (id, which: the mask of method 27)
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);

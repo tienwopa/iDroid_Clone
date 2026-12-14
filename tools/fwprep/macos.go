@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,9 +14,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/blacktop/go-plist"
 )
@@ -35,6 +38,7 @@ func macVolumeUUID(bsd string) string {
 // Display TimingElements and IOFBTransform are written with default geometry and synced at
 // boot by ikernel (kernel/iokit.cpp:sync_display_timing) to match --panel and --refresh.
 func buildMacRegistry(dt *dtNode) *regNode {
+	const displayUUID = "00000000-0000-0000-0000-000000000001"
 	id := &ids{0x100000100}
 
 	modelStr := macDevice
@@ -175,6 +179,7 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		batteryService(id),
 	}
 
 	// APFS storage hierarchy for macOS (System sealed + Data RW + Preboot + VM + iSC).
@@ -289,6 +294,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, nil),
 		hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, nil),
 		hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil),
+		hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04,
+			vDict{{"DisplayIntegrated", vBool(true)}, {"displayUUID", vStr(displayUUID)}}),
 	)
 
 	var find func(n *regNode, name string) *regNode
@@ -339,8 +346,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 					{"FullFrameRequired", vBool(true)},
 				}},
 				{"IOFBTransform", vU32(0)},
-				{"IOMFBUUID", vStr("00000000-0000-0000-0000-000000000001")},
-				{"DisplayContainerID", vStr("00000000-0000-0000-0000-000000000001")},
+				{"IOMFBUUID", vStr(displayUUID)},
+				{"DisplayContainerID", vStr(displayUUID)},
 				{"IOMFBDisplayRefresh", vU32(60)},
 				{"Transport", vDict{
 					{"Downstream", vStr("DisplayPort")},
@@ -580,7 +587,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.remoted":                          true,
 	"com.apple.CSCSupportd":                      true,
 	"com.apple.clocksyncd":                       true,
-	"com.apple.powerd":                           true,
 	"com.apple.AppSSODaemon":                     true,
 	"com.apple.AppSSOAgent.login":                true,
 	"com.apple.timed":                            true,
@@ -779,7 +785,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-3\n"
+const macLaunchdPruneVersion = "mac-4\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -790,6 +796,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
+	if err := disableMacBluetoothAudioPlugin(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -798,6 +807,28 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
+// HAL scan directory because com.apple.bluetoothd is pruned on macOS: otherwise the
+// plugin spins at ~40% CPU and leaks XPC objects retrying bluetoothd with zero backoff.
+func disableMacBluetoothAudioPlugin(root string) error {
+	src := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver")
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstDir := filepath.Join(root, "System/Library/Audio/Plug-Ins/HAL.disabled")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dstDir, "BTAudioHALPlugin.driver")
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 // refreshMacLaunchd re-runs macOS launchd pruning on an existing root when the offline
@@ -815,6 +846,115 @@ func refreshMacLaunchd(root string) error {
 		return nil
 	}
 	return applyMacLaunchdPruning(root)
+}
+
+// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
+// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
+// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
+// mDNSResponder's service cleanly.
+func ensureMacDNSJob(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	const service = "com.apple.dnssd.service"
+	dnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")
+	mdnsPlistPath := filepath.Join(root, "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist")
+
+	_, binErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if binErr != nil && !os.IsNotExist(binErr) {
+		return binErr
+	}
+	_, plistErr := os.Stat(dnsPlistPath)
+	if plistErr != nil && !os.IsNotExist(plistErr) {
+		return plistErr
+	}
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
+	// does not reference dev.idroid.dns, leave launchd.plist untouched.
+	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	if lds == nil {
+		return nil
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	if services == nil {
+		return nil
+	}
+
+	changed := false
+	installed := false
+	if binErr == nil {
+		installed = true
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "root",
+			"MachServices":     map[string]any{service: true},
+			"RunAtLoad":        true,
+			"KeepAlive":        true,
+		}
+		if services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job) || plistErr != nil {
+			delete(services, service)
+			lds[dnsJobKey] = job
+			changed = true
+		}
+	} else {
+		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
+			delete(lds, dnsJobKey)
+			services[service] = true
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, out); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
+	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
+		if b, err := plist.Marshal(mdns, plist.XMLFormat); err == nil {
+			if err := writeFileAtomic(mdnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(mdnsPlistPath, 0o444)
+		}
+		if installed {
+			b, err := plist.Marshal(lds[dnsJobKey], plist.XMLFormat)
+			if err != nil {
+				return err
+			}
+			if err := writeFileAtomic(dnsPlistPath, b); err != nil {
+				return err
+			}
+			_ = os.Chmod(dnsPlistPath, 0o444)
+		} else {
+			if err := os.Remove(dnsPlistPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
@@ -957,75 +1097,104 @@ func pruneMacLaunchd(root string) error {
 		}
 	}
 
-	laDir := filepath.Join(root, "System/Library/LaunchAgents")
-	laOrig := laDir + ".orig"
-	if _, err := os.Stat(laOrig); os.IsNotExist(err) {
-		if info, err := os.Stat(laDir); err == nil && info.IsDir() {
-			// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
-			laDis := laDir + ".disabled"
-			if disEntries, derr := os.ReadDir(laDis); derr == nil {
-				for _, e := range disEntries {
-					_ = os.Rename(filepath.Join(laDis, e.Name()), filepath.Join(laDir, e.Name()))
-				}
-				_ = os.RemoveAll(laDis)
-			}
-			if err := os.Rename(laDir, laOrig); err != nil {
-				return err
-			}
-		}
+	if err := pruneMacLaunchDir(root, "System/Library/LaunchAgents", macCoreAgents, true); err != nil {
+		return err
 	}
-	if origEntries, err := os.ReadDir(laOrig); err == nil {
-		if err := os.RemoveAll(laDir); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(laDir, 0o755); err != nil {
-			return err
-		}
-		for _, e := range origEntries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
-				continue
-			}
-			srcPath := filepath.Join(laOrig, e.Name())
-			rawAgent, err := os.ReadFile(srcPath)
-			if err != nil {
-				continue
-			}
-			baseLabel := strings.TrimSuffix(e.Name(), ".plist")
-			if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
-				continue
-			}
-			var job map[string]any
-			if _, err := plist.Unmarshal(rawAgent, &job); err != nil || job == nil {
-				continue
-			}
-			label, _ := job["Label"].(string)
-			if macDisabledDaemons[label] || macDisabledAgents[label] {
-				continue
-			}
-			if prog := macJobProgram(job); prog != "" {
-				if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
-					continue
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchDaemons", macCoreDaemons, false); err != nil {
+		return err
+	}
+	if err := pruneMacLaunchDir(root, "Library/Apple/System/Library/LaunchAgents", macCoreAgents, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// pruneMacLaunchDir backs up relDir to relDir.orig on first run and rewrites it
+// without disabled jobs and without auto-start keys on non-core jobs.
+func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabled bool) error {
+	dir := filepath.Join(root, relDir)
+	orig := dir + ".orig"
+	if _, err := os.Stat(orig); os.IsNotExist(err) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			if reabsorbDisabled {
+				// Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
+				dis := dir + ".disabled"
+				if disEntries, derr := os.ReadDir(dis); derr == nil {
+					for _, e := range disEntries {
+						_ = os.Rename(filepath.Join(dis, e.Name()), filepath.Join(dir, e.Name()))
+					}
+					_ = os.RemoveAll(dis)
 				}
 			}
-			dstPath := filepath.Join(laDir, e.Name())
-			if macCoreAgents[label] || macCoreAgents[baseLabel] {
-				if err := os.WriteFile(dstPath, rawAgent, 0o444); err != nil {
-					return err
-				}
-				continue
-			}
-			delete(job, "RunAtLoad")
-			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
-			delete(job, "StartInterval")
-			delete(job, "StartCalendarInterval")
-			outAgent, err := plist.Marshal(job, plist.XMLFormat)
-			if err != nil {
-				continue
-			}
-			if err := os.WriteFile(dstPath, outAgent, 0o444); err != nil {
+			if err := os.Rename(dir, orig); err != nil {
 				return err
 			}
+		}
+	} else if err != nil {
+		return err
+	}
+	origEntries, err := os.ReadDir(orig)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, e := range origEntries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
+			continue
+		}
+		srcPath := filepath.Join(orig, e.Name())
+		rawJob, err := os.ReadFile(srcPath)
+		if err != nil {
+			continue
+		}
+		baseLabel := strings.TrimSuffix(e.Name(), ".plist")
+		if macDisabledDaemons[baseLabel] || macDisabledAgents[baseLabel] {
+			continue
+		}
+		var job map[string]any
+		if _, err := plist.Unmarshal(rawJob, &job); err != nil || job == nil {
+			continue
+		}
+		label, _ := job["Label"].(string)
+		if macDisabledDaemons[label] || macDisabledAgents[label] {
+			continue
+		}
+		if prog := macJobProgram(job); prog != "" {
+			if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
+				continue
+			}
+		}
+		dstPath := filepath.Join(dir, e.Name())
+		// Never suppress XProtect security scan definitions in the Library/Apple overlay.
+		if core[label] || core[baseLabel] ||
+			strings.HasPrefix(label, "com.apple.XProtect") ||
+			strings.HasPrefix(baseLabel, "com.apple.XProtect") ||
+			strings.HasPrefix(label, "com.apple.Xprotect") ||
+			strings.HasPrefix(baseLabel, "com.apple.Xprotect") {
+			if err := os.WriteFile(dstPath, rawJob, 0o444); err != nil {
+				return err
+			}
+			continue
+		}
+		delete(job, "RunAtLoad")
+		delete(job, "KeepAlive")
+		delete(job, "LaunchEvents")
+		delete(job, "StartInterval")
+		delete(job, "StartCalendarInterval")
+		outJob, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			continue
+		}
+		if err := os.WriteFile(dstPath, outJob, 0o444); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1211,6 +1380,182 @@ func refreshMacLoginHint(root string) error {
 	return applyMacLoginHint(root)
 }
 
+const (
+	macDefaultWallpaperRelPath = "System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic"
+	macDefaultWallpaperURL     = "file:///System/Library/Desktop%20Pictures/.wallpapers/Sonoma%20Horizon/Sonoma%20Horizon.heic"
+	macWallpaperStoreRelPath   = "Users/darwin/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+	macWallpaperDefaultStamp   = "System/Library/Caches/idroid/wallpaper-default.version"
+	macWallpaperDefaultVersion = "1\n"
+)
+
+func macWallpaperSectionIsLinkedDefault(v any) bool {
+	sec, ok := v.(map[string]any)
+	if !ok || sec == nil {
+		return false
+	}
+	if typ, _ := sec["Type"].(string); typ != "linked" {
+		return false
+	}
+	if _, has := sec["Desktop"]; has {
+		return false
+	}
+	if _, has := sec["Idle"]; has {
+		return false
+	}
+	linked, ok := sec["Linked"].(map[string]any)
+	if !ok || linked == nil {
+		return false
+	}
+	content, ok := linked["Content"].(map[string]any)
+	if !ok || content == nil {
+		return false
+	}
+	choices, ok := content["Choices"].([]any)
+	if !ok || len(choices) != 1 {
+		return false
+	}
+	first, ok := choices[0].(map[string]any)
+	if !ok || first == nil {
+		return false
+	}
+	prov, _ := first["Provider"].(string)
+	return prov == "default"
+}
+
+// macWallpaperStoreIsSystemDefault reports whether Index.plist still selects only
+// macOS's unmodified linked "default" provider (the 4K 10-bit HEVC Aerial video) with
+// no per-Space, per-display, unlinked, or unrecognized customization.
+func macWallpaperStoreIsSystemDefault(raw []byte) bool {
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return false
+	}
+	for _, key := range []string{"Spaces", "Displays"} {
+		if v, exists := doc[key]; exists {
+			m, ok := v.(map[string]any)
+			if !ok || len(m) != 0 {
+				return false
+			}
+		}
+	}
+	if !macWallpaperSectionIsLinkedDefault(doc["AllSpacesAndDisplays"]) {
+		return false
+	}
+	if sysDef, exists := doc["SystemDefault"]; exists {
+		if !macWallpaperSectionIsLinkedDefault(sysDef) {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalMacStaticWallpaperIndex() ([]byte, error) {
+	cfg, err := plist.Marshal(map[string]any{
+		"type": "imageFile",
+		"url": map[string]any{
+			"relative": macDefaultWallpaperURL,
+		},
+	}, plist.BinaryFormat)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	choice := map[string]any{
+		"Provider":      "com.apple.wallpaper.choice.image",
+		"Files":         []any{},
+		"Configuration": cfg,
+	}
+	section := map[string]any{
+		"Type": "linked",
+		"Linked": map[string]any{
+			"LastSet": now,
+			"LastUse": now,
+			"Content": map[string]any{
+				"Choices":             []any{choice},
+				"Shuffle":             "$null",
+				"EncodedOptionValues": "$null",
+			},
+		},
+	}
+	return plist.Marshal(map[string]any{
+		"AllSpacesAndDisplays": section,
+		"SystemDefault":        section,
+		"Spaces":               map[string]any{},
+		"Displays":             map[string]any{},
+	}, plist.BinaryFormat)
+}
+
+// applyMacDefaultWallpaper seeds darwin's WallpaperAgent store with the built-in static
+// Sonoma Horizon HEIC image once per root so login avoids software-decoding the default
+// 4K 10-bit HEVC Aerial video (which stalls wallpaper rendering and burns CPU). Any
+// wallpaper already chosen by the user is preserved, and the version stamp guarantees
+// later user changes are never overwritten.
+func applyMacDefaultWallpaper(root string) error {
+	oldMask := syscall.Umask(0)
+	defer syscall.Umask(oldMask)
+
+	stampPath := filepath.Join(root, macWallpaperDefaultStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macWallpaperDefaultVersion {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(root, macDefaultWallpaperRelPath)); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser)); err != nil || !info.IsDir() {
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+
+	indexPath := filepath.Join(root, macWallpaperStoreRelPath)
+	writeStatic := false
+	raw, err := os.ReadFile(indexPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		writeStatic = true
+	} else if macWallpaperStoreIsSystemDefault(raw) {
+		writeStatic = true
+	}
+
+	if writeStatic {
+		appSupport := filepath.Join(root, "Users", macDefaultUser, "Library/Application Support/com.apple.wallpaper")
+		if err := os.MkdirAll(appSupport, 0o755); err != nil {
+			return err
+		}
+		storeDir := filepath.Join(appSupport, "Store")
+		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+			return err
+		}
+		b, err := marshalMacStaticWallpaperIndex()
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomicMode(indexPath, b, 0o600); err != nil {
+			return err
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomicMode(stampPath, []byte(macWallpaperDefaultVersion), 0o644)
+}
+
+// refreshMacDefaultWallpaper upgrades an existing macOS root's default Aerial wallpaper
+// to the static Sonoma Horizon picture once while preserving any user-chosen wallpaper.
+func refreshMacDefaultWallpaper(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return applyMacDefaultWallpaper(root)
+}
+
 // ensureMacFramebufferPrefs sets software cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -1287,6 +1632,30 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+// SecurityAgent prefers DefaultDesktop.heic over DefaultBackground.jpg. Decoding
+// the stock aerial can block in VideoToolbox XPC while ImageIO holds a lock
+// needed for the first login frame. Keep both images and set aside only the
+// stock selector when the firmware also supplies the matching JPEG.
+func preferMacLoginJPEG(root string) error {
+	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"
+	dir := filepath.Join(root, "System/Library/CoreServices")
+	heic := filepath.Join(dir, "DefaultDesktop.heic")
+	if target, _ := os.Readlink(heic); target != aerial+".heic" {
+		return nil
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "DefaultBackground.jpg")); target != aerial+".jpg" {
+		return nil
+	}
+	if st, err := os.Lstat(filepath.Join(root, aerial+".jpg")); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return nil
+	}
+	backup := heic + ".idroid-original"
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(heic, backup)
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1295,9 +1664,9 @@ func prepareMacOSData(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	// 1. Seed Data volume templates (/private, /Library, /Users) from SSV.
+	// 1. Seed Data volume templates (/Applications, /private, /Library, /Users) from SSV.
 	tmpl := filepath.Join(root, "System/Library/Templates/Data")
-	for _, sub := range []string{"private", "Library", "Users"} {
+	for _, sub := range []string{"Applications", "private", "Library", "Users"} {
 		src := filepath.Join(tmpl, sub)
 		if info, err := os.Stat(src); err == nil && info.IsDir() {
 			if err := copyTreeIfMissing(src, filepath.Join(root, sub)); err != nil {
@@ -1311,6 +1680,7 @@ func prepareMacOSData(root string) error {
 		".resolve",
 		"System/Volumes/Data",
 		"System/Volumes/Preboot/Cryptexes/OS",
+		"System/Volumes/Preboot/Cryptexes/App",
 		"System/Volumes/VM",
 		"System/Library/Caches/idroid",
 		"System/Library/LaunchAgents",
@@ -1342,8 +1712,14 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
-	for _, d := range []string{"", ".resolve", "System", "System/Library", "System/Library/xpc", "Library", "private", "private/var", "private/var/db", "Users"} {
+	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
+	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.
+	for _, d := range []string{
+		"", ".resolve", "System", "System/Library", "System/Library/xpc",
+		"System/Volumes", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes",
+		"System/Volumes/Preboot/Cryptexes/OS", "System/Volumes/Preboot/Cryptexes/App",
+		"Library", "private", "private/var", "private/var/db", "Users",
+	} {
 		_ = os.Chmod(filepath.Join(root, d), 0o755)
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
@@ -1479,6 +1855,7 @@ func prepareMacOSData(root string) error {
 	}
 
 	dockApps := [][2]string{
+		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
 		{"Calculator", "file:///System/Applications/Calculator.app"},
@@ -1536,6 +1913,13 @@ func prepareMacOSData(root string) error {
 	// CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
 	// which ikernel's single-plane framebuffer presenter rejects.
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := applyMacDefaultWallpaper(root); err != nil {
+		return err
+	}
+
+	if err := preferMacLoginJPEG(root); err != nil {
 		return err
 	}
 
@@ -1625,6 +2009,9 @@ func repairMacOSData(root string) error {
 	_ = os.Chmod(setupDone, 0o644)
 
 	if err := ensureMacFramebufferPrefs(root); err != nil {
+		return err
+	}
+	if err := applyMacDefaultWallpaper(root); err != nil {
 		return err
 	}
 	for _, p := range []string{
