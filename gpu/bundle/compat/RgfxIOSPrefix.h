@@ -35,4 +35,25 @@ typedef NS_ENUM(NSUInteger, MTLDeviceLocation) {
 	MTLDeviceLocationUnspecified = NSUIntegerMax,
 };
 
+// Metal 27 SDK symbols missing when building the guest bundle on Xcode 26 (iPhoneOS 26.x SDK).
+#if defined(__OBJC__) && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+@class MTLTensorBufferAttachments;
+
+typedef NS_ENUM(NSUInteger, MTLTensorPlaneType) {
+	MTLTensorPlaneTypeDefault = 0,
+};
+
+typedef NS_ENUM(NSInteger, MTLForwardProgressUsage) {
+	MTLForwardProgressUsageDefault = 0,
+};
+
+@interface MTLComputePipelineDescriptor (IdroidXcode26Compat)
+@property (nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+@end
+
+@interface MTLTextureViewDescriptor (IdroidXcode26Compat)
+@property (nonatomic) float minLOD;
+@end
+#endif
+
 #endif
