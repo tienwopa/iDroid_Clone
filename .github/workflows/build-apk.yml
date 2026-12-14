@@ -191,7 +191,19 @@ jobs:
         if: inputs.build_mode == 'full-gpu'
         env:
           BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+        run: |
+          if ! JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host; then
+            echo "::group::Metal bundle compile error logs"
+            for f in build/gpu/bundle/obj/*.log; do
+              [ -f "$f" ] || continue
+              if grep -q ' error: ' "$f"; then
+                echo "=== $f ==="
+                cat "$f"
+              fi
+            done
+            echo "::endgroup::"
+            exit 1
+          fi
 
       - name: Build Turnip/PanVK drivers & libadrenotools
         if: inputs.build_mode == 'full-gpu' && inputs.build_driver && steps.driver.outputs.cache-hit != 'true'
