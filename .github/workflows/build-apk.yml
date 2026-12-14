@@ -165,8 +165,25 @@ jobs:
 
       - name: Build iOS guest components (camera, audio, installer, DNS)
         run: |
+          set -euo pipefail
           scripts/build-camera.sh
-          scripts/build-audio.sh
+
+          # Xcode < 27 iPhoneOS SDKs omit CoreAudio/AudioServerPlugIn.h (present in MacOSX SDK).
+          # Expose missing CoreAudio HAL headers via CPATH without shadowing iOS SDK headers.
+          IOS_CA="$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/CoreAudio.framework/Headers"
+          MAC_CA="$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/CoreAudio.framework/Headers"
+          if [ ! -f "$IOS_CA/AudioServerPlugIn.h" ] && [ -f "$MAC_CA/AudioServerPlugIn.h" ]; then
+            COMPAT_INC="$RUNNER_TEMP/coreaudio-compat"
+            mkdir -p "$COMPAT_INC/CoreAudio"
+            for h in "$MAC_CA"/*.h; do
+              base="$(basename "$h")"
+              [ -f "$IOS_CA/$base" ] || ln -sf "$h" "$COMPAT_INC/CoreAudio/$base"
+            done
+            CPATH="$COMPAT_INC${CPATH:+:$CPATH}" scripts/build-audio.sh
+          else
+            scripts/build-audio.sh
+          fi
+
           scripts/build-installer.sh
           scripts/build-dns.sh
 
