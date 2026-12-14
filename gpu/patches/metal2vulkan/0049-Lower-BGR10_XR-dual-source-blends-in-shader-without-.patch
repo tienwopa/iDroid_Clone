@@ -1,4 +1,4 @@
-From c4e8f18a50aa20e9589b3bf316ce60bcda5413dc Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tienwopa <tienthcstb123@gmail.com>
 Date: Mon, 14 Dec 2026 22:59:07 +0700
 Subject: [PATCH] Lower BGR10_XR dual-source blends in shader without
@@ -13,7 +13,7 @@ Devices such as ARM Immortalis-G720 / Mali-G720 lack VkPhysicalDeviceFeatures.du
  4 files changed, 64 insertions(+), 8 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 9a7914d..5dc6062 100644
+index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
@@ -26,7 +26,7 @@ index 9a7914d..5dc6062 100644
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index b6ed3e4..590d36c 100644
+index b6ed3e4ef276bb09a6a985dcc2e00f5c72fb8bef..590d36c0df32a1b5e068868f63e2e362ecf7642c 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -34,7 +34,7 @@
@@ -71,7 +71,7 @@ index b6ed3e4..590d36c 100644
              return Err(refused_blend(e));
          }
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 3b13c0a..fbe2bff 100644
+index 3b13c0a4ddb0fc9e03ad18aeef47e8cd69a5fb8f..fbe2bff93dc44eaf24b5fc63b4628144a755e83e 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
 @@ -309,6 +309,21 @@ pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
@@ -137,7 +137,7 @@ index 3b13c0a..fbe2bff 100644
          return false;
      }
 diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
-index 5df1940..7ecb01c 100644
+index 5df1940ceb3acff4770e5b7db92f45591c67d905..7ecb01c7c6f11ffeae9ad9b57995af57fbc0943c 100644
 --- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
 @@ -420,9 +420,17 @@ pub fn graphics_state(
@@ -159,6 +159,3 @@ index 5df1940..7ecb01c 100644
                                  ) || !p.fields().enabled.features.contains(
                                      &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
                                  ) {
--- 
-2.54.0.windows.1
-
