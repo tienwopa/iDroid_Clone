@@ -128,7 +128,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: manual-driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh') }}
+          key: manual-driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: Cache Metal bundles
         if: inputs.build_mode == 'full-gpu'
@@ -163,7 +163,7 @@ jobs:
       - name: Build ikernel
         run: scripts/build.sh
 
-      - name: Build iOS guest components (camera, audio, installer, DNS)
+      - name: Build iOS guest components (camera, audio, installer, DNS, location)
         run: |
           set -euo pipefail
           scripts/build-camera.sh
@@ -186,6 +186,7 @@ jobs:
 
           scripts/build-installer.sh
           scripts/build-dns.sh
+          scripts/build-location.sh
 
       - name: Build GPU library, Metal bundle & host
         if: inputs.build_mode == 'full-gpu'
