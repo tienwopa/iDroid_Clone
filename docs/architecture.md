@@ -30,7 +30,8 @@ app and links are structured, and where everything lives in the repository.
   Armv8.3 features (RCpc, JSCVT, PAuth), authenticated branches and loads
   are rewritten to plain forms (and `LDAPR` to `LDAR` when RCpc is absent); remaining
   unsupported instructions trap and are handled in software by `ikernel` (`isa_compat.cpp`,
-  experimental).
+  experimental). A shared-cache `pacga` that traps is rewritten to a branch into a stub
+  that computes the same keyed code without a signal ([pacga.md](pacga.md)).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
   framebuffer service that Core Animation's software renderer draws into; touch, buttons,
@@ -137,8 +138,10 @@ and the phone's code patches (chosen by the cache's UUID; the functions are the 
   server at every change of the display's state and SpringBoard's backlight watchdog ends
   SpringBoard every 100 seconds. `fwprep registry` adds an `AppleARMBacklight` under the
   tree's `backlight` node where the node has an LCD's current table, with the brightness
-  range and calibration from the tree's own product values. The brightness the guest sets
-  goes nowhere: the host's screen has its own.
+  range and calibration from the tree's own product values. The phone publishes the same
+  virtual control on its OLED panel so CoreBrightness can track the slider. The last word
+  of IDPW carries its 16.16 position plus one (zero means unavailable). An opt-in setting
+  applies it to the iDroid window only, leaving Android system brightness alone.
 
 From the shell, boot an iPad's root with `ikernel` itself, as the app does:
 
@@ -164,7 +167,8 @@ presenting each swap's surface via `AHardwareBuffer` straight to the app's layer
 copy, at the screen's refresh rate. When the APK is built after `scripts/gpu-sources.sh` and
 `scripts/build-gpu.sh`, the app carries `libgpuhost.so`, `libreims_vgpu.so`,
 `libreims_vgpu_compile.so`, and `reims-graphics.bundle` and starts `gpu-host` automatically
-(`Gpu.java`); otherwise it falls back to CPU rendering.
+(`Gpu.java`). Where the host does not start, the app boots iOS on the CPU only if the user
+chose CPU rendering in the setup guide (`Gpu.cpuAllowed`).
 
 See [gpu/README.md](../gpu/README.md) for the GPU architecture, build/test instructions, and
 benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep dives.
@@ -349,7 +353,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `kernel/threads.cpp`, `kevent.cpp` | pthreads, the workqueue, semaphores; `kqueue`, `kevent`, workloops |
 | `kernel/proc.cpp`, `shm.cpp`, `vm.cpp`, `memobj.cpp` | processes; the shared arena and its locks; the guest address space; memory entries |
 | `kernel/iokit.cpp`, `iosurface.cpp`, `hostlink.cpp` | IOKit registry and user clients (framebuffer, HID, keybag); IOSurface; the panel link and the audio link |
-| `kernel/isa_compat.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions; code-signing stubs; GPU IOKit transport |
+| `kernel/isa_compat.cpp`, `pacga.cpp`, `codesign.cpp`, `gpu.cpp` | software fallbacks for missing Armv8.3 instructions (and the stubs that replace a trapping `pacga`); code-signing stubs; GPU IOKit transport |
 | `kernel/gen/` | trap and MIG routine names, generated from XNU's tables (`tools/gen_*_names.py`) |
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |

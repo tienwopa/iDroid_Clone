@@ -35,24 +35,19 @@ typedef NS_ENUM(NSUInteger, MTLDeviceLocation) {
 	MTLDeviceLocationUnspecified = NSUIntegerMax,
 };
 
-// Metal 27 SDK symbols missing when building the guest bundle on Xcode 26 (iPhoneOS 26.x SDK).
-#if defined(__OBJC__) && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+// iOS 27 Metal names used by the Dec 15 reims-vgpu bundle (mirroring src/RgfxSdkCompat.h for
+// builds on the iOS 26 SDK).
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+typedef NSInteger MTLTensorPlaneType;
+typedef NSInteger MTLForwardProgressUsage;
 @class MTLTensorBufferAttachments;
 
-typedef NS_ENUM(NSUInteger, MTLTensorPlaneType) {
-	MTLTensorPlaneTypeDefault = 0,
-};
-
-typedef NS_ENUM(NSInteger, MTLForwardProgressUsage) {
-	MTLForwardProgressUsageDefault = 0,
-};
-
-@interface MTLComputePipelineDescriptor (IdroidXcode26Compat)
-@property (nonatomic) MTLForwardProgressUsage forwardProgressUsage;
+@interface MTLComputePipelineDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) MTLForwardProgressUsage forwardProgressUsage;
 @end
 
-@interface MTLTextureViewDescriptor (IdroidXcode26Compat)
-@property (nonatomic) float minLOD;
+@interface MTLTextureViewDescriptor (RgfxIOSSdkCompat)
+@property(nonatomic) float minLOD;
 @end
 #endif
 

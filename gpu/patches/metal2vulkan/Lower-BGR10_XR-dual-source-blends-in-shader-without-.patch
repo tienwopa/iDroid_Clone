@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: tienwopa <tienthcstb123@gmail.com>
-Date: Tue, 15 Dec 2026 23:21:10 +0700
+Date: Wed, 16 Dec 2026 19:51:23 +0700
 Subject: [PATCH] Lower BGR10_XR dual-source blends in shader without
  dualSrcBlend
 
@@ -16,15 +16,15 @@ Signed-off-by: tienwopa <tienthcstb123@gmail.com>
  4 files changed, 70 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9214f6035f8befc953af92bc88f5bfe8af3da26a 100644
+index 9214f6035f8befc953af92bc88f5bfe8af3da26a..9796a7a118d946abc33b93abec59d28691e10e23 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2477;
-+pub const SEMANTICS_VERSION: u32 = 2478;
+-pub const SEMANTICS_VERSION: u32 = 2478;
++pub const SEMANTICS_VERSION: u32 = 2479;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

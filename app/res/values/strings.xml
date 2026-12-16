@@ -43,7 +43,7 @@
     <string name="device_unsupported">This device cannot run iOS.</string>
 
     <string name="gpu_title">Graphics</string>
-    <string name="gpu_body">iOS draws with this device\'s GPU where it can. Without it, iOS draws on the processor: it works, but slowly.</string>
+    <string name="gpu_body">iOS draws with this device\'s GPU. A device whose GPU cannot draw for iOS is not supported.</string>
     <string name="gpu_checking">Checking the GPU…</string>
     <string name="gpu_ok">The GPU can draw for iOS.</string>
     <string name="gpu_experimental">Experimental GPU support (PanVK): the GPU can draw for iOS.</string>
@@ -126,16 +126,9 @@
     <string name="staging_changed">The selected device or its installation changed. Nothing was deleted.</string>
     <string name="staging_failed">Some temporary files remain. Try clearing them again.</string>
 
-    <string name="notice_title">Expect a slow iPhone</string>
-    <string name="notice_banner_title">This device is below what iDroid recommends</string>
-    <string name="notice_banner_body">iOS will start and can be used, but it will be slow in places. That is expected on this device.</string>
-    <string name="notice_cpu">iOS draws on the processor instead of the GPU: animations and scrolling will stutter, and some screens or apps may not draw correctly.</string>
-    <string name="notice_memory">%1$s. 8 GB is recommended: apps may close when several are open, and Android may stop iOS when memory runs low.</string>
-    <string name="notice_expected">These are expected on this device, not bugs. If you report a problem, mention the device\'s model and memory, so that a real bug can be told apart from them.</string>
-    <string name="notice_continue">I understand</string>
 
     <string name="first_boot_title">The first start</string>
-    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that stops iOS.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
+    <string name="first_boot_body">The first start of iOS builds its app registry and Home Screen. That takes <b>about a minute</b>. Later starts are faster.\n\n• Keep iDroid open and the screen on. Do not swipe it away from the recent apps: that may interrupt setup.\n• Better plugged in: it works the processor hard.\n• Android\'s back gesture from the left edge is iOS\'s back. The volume keys are the iPhone\'s.</string>
     <string name="first_boot_body_mac">The first start of macOS boots to LoginWindow and builds the desktop session. That takes <b>about a minute</b>. Later starts are faster.\n\n• Sign in at LoginWindow with account <b>darwin</b> and initial password <b>darwin</b>.\n• Touch works directly on the screen by default. Pull down (or tap) the small notch tab at the top-center to open the Mac bar and switch live between native touch and <b>Trackpad</b> mode (one finger moves the pointer, tap to click, hold half a second then slide to drag, two fingers to right-click or scroll).\n• Open the Android keyboard and Mac modifier keys from the top bar or the floating <b>⌨</b> button in the bottom-right corner (which can be hidden in Settings).\n• Keep iDroid open and the screen on. Better plugged in: it works the processor hard.</string>
     <string name="first_boot_start">Start iOS</string>
     <string name="first_boot_no_firmware">The firmware is not installed yet.</string>
@@ -184,6 +177,9 @@
 
     <string name="pad_zoom_guest">Use two fingers in iPadOS</string>
     <string name="pad_zoom_panel">Use two fingers to zoom the iPad screen</string>
+    <string name="settings_pad_zoom">Panel zoom</string>
+    <string name="settings_pad_zoom_on">Two fingers zoom and pan the iPad screen. Turn off to give pinches to iPadOS instead</string>
+    <string name="settings_pad_zoom_off">Two fingers go to iPadOS as a pinch. Turn on to zoom and pan the iPad screen</string>
 
     <string name="local_open">Open local IPSW</string>
     <string name="local_install">Preparing from local IPSW</string>
@@ -198,17 +194,36 @@
     <string name="settings_beta">Beta builds</string>
     <string name="settings_beta_detail">Also offer builds of the latest code, made at every change</string>
     <string name="settings_beta_note">Beta builds are published without being tested. Turned off, the one installed stays until the next release: Android does not install an older version over a newer one.</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_language_app">App language</string>
+    <string name="settings_language_system">System default</string>
+    <string name="settings_language_note">The iDroid interface uses this language.</string>
+    <string name="settings_language_guest">Guest system language</string>
+    <string name="settings_language_guest_system">Follow Android</string>
+    <string name="settings_language_guest_note">The guest system uses this language at the next boot.</string>
     <string name="settings_device">Device</string>
+    <string name="settings_download_connections">Firmware download connections</string>
+    <string name="settings_download_connections_help">Apple\'s servers give each connection only so much speed, so the firmware is fetched over several ranges at once. Use one connection if the network blocks or slows parallel downloads. Fewer connections use less CPU, memory and battery but may download more slowly. A change applies the next time a download starts; if one is running, pause and continue.</string>
+    <string name="settings_download_connections_one">1 connection</string>
+    <string name="settings_download_connections_many">%1$d connections</string>
     <string name="settings_device_current">running now</string>
     <string name="settings_device_switch">Switch to %1$s?</string>
     <string name="settings_device_switch_detail">%1$s is powered off; what is on it stays. A device without firmware yet downloads its own first.</string>
     <string name="settings_nav_bar">Android navigation bar</string>
     <string name="settings_nav_bar_on">Kept shown below the screen, so a swipe up from the bottom edge always reaches iOS</string>
     <string name="settings_nav_bar_off">Hidden; a swipe from the bottom edge can bring it back</string>
+    <string name="location_access">Android location permission</string>
+    <string name="location_allowed">Allowed. Each app also needs permission in the guest.</string>
+    <string name="location_denied">Off. To use your location in Maps, open Permissions → Location and allow access while using iDroid.</string>
     <string name="settings_camera">iPhone camera</string>
     <string name="settings_camera_detail">Turn off to reduce memory and GPU use when you don’t need the camera. Takes effect the next time iOS starts.</string>
+    <string name="camera_permission_off">Allow camera access in iDroid’s Android app settings.</string>
+    <string name="camera_wide">Prefer ultra wide</string>
+    <string name="camera_wide_detail">Use the widest view when the iPhone rear camera next opens. The zoom labels in iOS stay the same.</string>
     <string name="settings_pip">Picture-in-picture</string>
     <string name="settings_pip_on">Show the %1$s in a small window when you go Home on Android</string>
+    <string name="stop_on_remove">Shut down iOS on swipe</string>
+    <string name="stop_on_remove_detail">Swiping the iPhone away from Android Recents ends this session. Unsaved work may be lost. Going Home keeps it running.</string>
     <string name="settings_pip_off">Send the %1$s to the background when you go Home on Android</string>
     <string name="settings_watch_charger">Watch on its charger</string>
     <string name="settings_watch_charger_on">Charges with this phone, and shows Nightstand mode when left alone</string>
@@ -244,7 +259,9 @@
     <string name="settings_mac_trackpad">Trackpad</string>
     <string name="settings_mac_touch_external">When macOS is shown on an external screen, this device acts as a trackpad.</string>
     <string name="settings_mac_keyboard_button">Floating keyboard button</string>
-    <string name="settings_mac_keyboard_button_detail">Show the ⌨ button in the bottom-right corner. You can still open the keyboard from the top bar.</string>
+    <string name="settings_mac_keyboard_button_detail">Show the ⌨ button in the bottom-right corner. You can still open the keyboard from the top bar when its handle is enabled; hiding both requires re-enabling one in Settings.</string>
+    <string name="settings_mac_top_handle">Top shortcut pull-down handle</string>
+    <string name="settings_mac_top_handle_detail">Show the pull-down shortcut bar handle at the top center of the menu bar. Hiding both this handle and the floating keyboard button requires re-enabling one in Settings to open the on-screen keyboard.</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
@@ -276,8 +293,12 @@
     <string name="settings_performance_detail">Delivered frame rate, screen refresh and guest target</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub: a bug report, a question or an idea</string>
+    <string name="feedback_prefill">Open bug report with these details</string>
+    <string name="feedback_chooser">Choose on GitHub without sharing details</string>
     <string name="settings_logs">Share logs</string>
     <string name="settings_logs_detail">iOS\'s, the GPU\'s and the setup\'s logs, in a ZIP file</string>
+    <string name="logs_text">Logs as text</string>
+    <string name="logs_text_detail">If ZIP upload fails, review device details and log excerpts. Remove personal information before sharing.</string>
     <string name="logs_collecting">Collecting the logs…</string>
     <string name="logs_failed">Could not collect the logs: %1$s</string>
     <string name="settings_about">About</string>
